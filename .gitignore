@@ -1,0 +1,28 @@
+# Build directories
+out/
+build/
+cmake-build-*/
+CMakeUserPresets.json
+
+# Visual Studio / MSVC
+.vs/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+*.pdb
+*.ilk
+*.obj
+*.idb
+*.tlog
+
+# Logs & Runtime artifacts
+*.log
+steam_appid.txt
+vespera_shadow/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
