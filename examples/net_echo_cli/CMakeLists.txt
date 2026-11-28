@@ -1,0 +1,7 @@
+add_executable(net_echo_cli main.cpp)
+target_link_libraries(net_echo_cli PRIVATE vespera::core vespera::net_enet vespera::compile_options)
+if(VESPERA_ENABLE_STEAM)
+    target_link_libraries(net_echo_cli PRIVATE vespera::net_steam)
+    vespera_copy_steam_runtime(net_echo_cli)
+endif()
+set_target_properties(net_echo_cli PROPERTIES FOLDER "vespera/examples")

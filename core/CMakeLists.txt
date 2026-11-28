@@ -32,6 +32,9 @@ add_library(vespera_core STATIC
     src/hook/thread_freeze.hpp
     src/hook/thread_freeze.cpp
     src/hook/hook_manager.cpp
+    src/net/metrics.cpp
+    src/net/transport_loopback.cpp
+    src/net/net_bridge.cpp
 
     ${PROJECT_SOURCE_DIR}/include/vespera/core/result.hpp
     ${PROJECT_SOURCE_DIR}/include/vespera/core/spsc_queue.hpp
@@ -43,7 +46,12 @@ add_library(vespera_core STATIC
     ${PROJECT_SOURCE_DIR}/include/vespera/memory/watcher.hpp
     ${PROJECT_SOURCE_DIR}/include/vespera/hook/hook_handle.hpp
     ${PROJECT_SOURCE_DIR}/include/vespera/hook/hook_manager.hpp
-    ${PROJECT_SOURCE_DIR}/include/vespera/hook/frame_loop.hpp)
+    ${PROJECT_SOURCE_DIR}/include/vespera/hook/frame_loop.hpp
+    ${PROJECT_SOURCE_DIR}/include/vespera/net/types.hpp
+    ${PROJECT_SOURCE_DIR}/include/vespera/net/metrics.hpp
+    ${PROJECT_SOURCE_DIR}/include/vespera/net/transport.hpp
+    ${PROJECT_SOURCE_DIR}/include/vespera/net/loopback_transport.hpp
+    ${PROJECT_SOURCE_DIR}/include/vespera/net/net_bridge.hpp)
 add_library(vespera::core ALIAS vespera_core)
 
 target_include_directories(vespera_core PUBLIC

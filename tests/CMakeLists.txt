@@ -25,3 +25,6 @@ endif()
 
 vespera_add_test(test_hook   test_hook.cpp)
 target_link_libraries(test_hook PRIVATE vespera_test_targets)
+
+vespera_add_test(test_net    test_net.cpp)
+target_link_libraries(test_net PRIVATE vespera::net_enet)

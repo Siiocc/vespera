@@ -1,7 +1,8 @@
 # Vespera third-party dependencies (FetchContent, pinned tags).
 #
 # M1 scope: safetyhook (+ Zydis/Zycore), spdlog, Catch2 v3.
-# Later milestones add enet / lua / sol2 here.
+# M2 scope: enet. Steamworks is an optional local SDK (cmake/FindSteamworks.cmake).
+# Later milestones add lua / sol2 here.
 
 include(FetchContent)
 
@@ -47,7 +48,33 @@ FetchContent_Declare(spdlog
     SYSTEM
     EXCLUDE_FROM_ALL)
 
-FetchContent_MakeAvailable(Zydis safetyhook spdlog)
+# --- ENet (M2: UDP transport backend) ---------------------------------------
+# Built with its own default flags: vespera::compile_options (/W4 /WX) is never
+# attached to the third-party `enet` target.
+FetchContent_Declare(enet
+    GIT_REPOSITORY https://github.com/lsalzman/enet.git
+    GIT_TAG        v1.3.18
+    GIT_SHALLOW    ON
+    SYSTEM
+    EXCLUDE_FROM_ALL)
+
+FetchContent_MakeAvailable(Zydis safetyhook spdlog enet)
+
+if(TARGET enet)
+    # Upstream uses directory-scoped include_directories(); publish the header
+    # path as a SYSTEM usage requirement so /external:W0 covers <enet/enet.h>.
+    target_include_directories(enet SYSTEM INTERFACE "${enet_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(enet INTERFACE ws2_32 winmm)
+    endif()
+    set_target_properties(enet PROPERTIES FOLDER "third_party")
+    if(MSVC)
+        # Upstream C sources trip C5287 / C4996 (deprecated gethostbyname) on
+        # current MSVC. Third-party code: keep its build quiet, never /WX.
+        target_compile_options(enet PRIVATE /w)
+        target_compile_definitions(enet PRIVATE _WINSOCK_DEPRECATED_NO_WARNINGS _CRT_SECURE_NO_WARNINGS)
+    endif()
+endif()
 
 # --- Catch2 v3 (tests only) -------------------------------------------------
 if(VESPERA_BUILD_TESTS)
