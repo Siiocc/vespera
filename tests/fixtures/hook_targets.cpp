@@ -34,3 +34,16 @@ VSP_TARGET int vsp_target_slow(int a) {
     acc = acc - 6;
     return acc;
 }
+
+// M4: parameterless "game loop" target for GenericTickHost / RuntimeContext.
+static volatile long g_vsp_tick_calls = 0;
+
+VSP_TARGET void vsp_target_tick() {
+    volatile int acc = 7;
+    acc = acc * 3;
+    acc = acc ^ 0x2A2A;
+    acc = acc ^ 0x2A2A;
+    g_vsp_tick_calls = g_vsp_tick_calls + (acc == 21 ? 1 : 0);
+}
+
+VSP_TARGET long vsp_target_tick_calls() { return g_vsp_tick_calls; }

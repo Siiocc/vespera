@@ -20,6 +20,7 @@ target_link_libraries(vespera_hook_safetyhook PRIVATE safetyhook::safetyhook ves
 # ---------------------------------------------------------------------------
 add_library(vespera_core STATIC
     src/log.cpp
+    src/runtime.cpp
     src/common/seh_guard.c
     src/common/seh_guard.h
     src/memory/win_memory_util.hpp
@@ -42,6 +43,7 @@ add_library(vespera_core STATIC
     ${PROJECT_SOURCE_DIR}/include/vespera/core/result.hpp
     ${PROJECT_SOURCE_DIR}/include/vespera/core/spsc_queue.hpp
     ${PROJECT_SOURCE_DIR}/include/vespera/core/log.hpp
+    ${PROJECT_SOURCE_DIR}/include/vespera/core/runtime.hpp
     ${PROJECT_SOURCE_DIR}/include/vespera/memory/types.hpp
     ${PROJECT_SOURCE_DIR}/include/vespera/memory/accessor.hpp
     ${PROJECT_SOURCE_DIR}/include/vespera/memory/scanner.hpp

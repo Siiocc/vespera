@@ -48,3 +48,7 @@ target_include_directories(test_script_sync PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # Plugins are loaded at runtime from the test executable's directory.
 add_dependencies(test_script_sync vespera_sample_plugin vespera_sample_plugin_v2 vespera_sample_plugin_badabi
                  vespera_test_targets)
+
+# --- M4: runtime / frame hosts ------------------------------------------------
+vespera_add_test(test_runtime test_runtime.cpp)
+target_link_libraries(test_runtime PRIVATE vespera::net_enet vespera::hook_render vespera_test_targets d3d11 dxgi)
