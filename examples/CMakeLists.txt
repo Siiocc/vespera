@@ -1,0 +1,1 @@
+add_subdirectory(net_echo_cli)

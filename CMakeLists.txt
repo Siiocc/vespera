@@ -24,9 +24,26 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 option(VESPERA_BUILD_TESTS "Build Catch2 unit tests" ON)
 option(VESPERA_WARNINGS_AS_ERRORS "Treat warnings in Vespera's own targets as errors" ON)
+option(VESPERA_BUILD_EXAMPLES "Build example programs (net_echo_cli)" ON)
+option(VESPERA_ENABLE_STEAM "Build the Steamworks P2P backend (needs STEAMWORKS_SDK_DIR)" ON)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(Dependencies)
+
+# Optional Steamworks SDK: a missing SDK disables the Steam backend for this
+# configure run (normal variable shadows the cache option, so pointing
+# STEAMWORKS_SDK_DIR at an SDK later re-enables it without editing the cache).
+if(VESPERA_ENABLE_STEAM)
+    find_package(Steamworks QUIET)
+    if(Steamworks_FOUND)
+        message(STATUS "Vespera: Steamworks SDK found at ${STEAMWORKS_SDK_DIR} - VESPERA_ENABLE_STEAM=ON")
+    else()
+        set(VESPERA_ENABLE_STEAM OFF)
+        message(STATUS "Vespera: Steamworks SDK not found (set STEAMWORKS_SDK_DIR) - VESPERA_ENABLE_STEAM=OFF, skipping vespera_net_steam")
+    endif()
+else()
+    message(STATUS "Vespera: VESPERA_ENABLE_STEAM=OFF (disabled by option)")
+endif()
 
 # ---------------------------------------------------------------------------
 # Shared compile settings for every Vespera-owned target (not third-party).
@@ -60,6 +77,11 @@ if(MSVC)
 endif()
 
 add_subdirectory(core)
+add_subdirectory(backends)
+
+if(VESPERA_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+endif()
 
 if(VESPERA_BUILD_TESTS)
     enable_testing()
