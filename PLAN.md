@@ -84,33 +84,42 @@
 
 ---
 
-## Milestone 3 (M3): 扩展层 `vespera::script` 与状态/过图同步总线
+## Milestone 3 (M3): 扩展层 `vespera::script`、带纪元屏障的过图同步总线与论文级评测基准
 
 ### 输入前提与依赖
-- 依赖 M1（Memory/Hook）与 M2（Net/LoopbackTransport/NetBridge）。
-- 参照 `SPEC.md` 第 3.3（`StateSyncBus`）、3.4 节。
-- 新增依赖：`lua` (5.4) + `sol2`（通过 `FetchContent` 引入）。
+- 依赖 M1（Memory/Hook/`vespera::compile_options`）与 M2（`vespera::net` / `LoopbackTransport` + `LinkProfile` / `NetBridge` / `LatencySampler`）。
+- 参照 `SPEC.md` 第 3.3（`StateSyncBus`）、3.4 节（`vespera::script`）。
+- 新增依赖：`lua` (5.4) + `sol2`（通过 `FetchContent` 引入，均以 `SYSTEM` 方式隔离头文件，Lua 静态库不挂载 `/W4 /WX`）。
 
 ### 待实现文件列表
-1. 状态与过图同步总线：
+1. 状态与带纪元（Epoch-Fenced）过图同步总线：
    - `include/vespera/net/sync_bus.hpp`
-   - `core/src/net/sync_bus.cpp`（二进制协议封包：`[MsgType:1B][Key/SceneId:4B][Payload...]`；实现属性增量同步与 `SceneTransitionBarrier` 多人过图握手）
-2. 插件与脚本宿主：
+   - `core/src/net/sync_bus.cpp`（紧凑二进制帧协议 `[MsgType:1B][Epoch:4B][KeyOrSceneId:4B][PayloadLen:4B][Payload...]`；双通道分离——高频属性默认 Unreliable、过图控制帧强制 Reliable；实现 `SceneTransitionBarrier` 多人过图状态机，支持中途 Peer 断线动态重算仲裁、过图超时自动中止恢复、过期 Epoch 包丢弃及内置 `SyncBusMetrics`）
+2. 热重载 C++ 插件与 Lua 脚本宿主：
    - `include/vespera/script/{game_adapter.hpp, plugin_loader.hpp, lua_host.hpp}`
-   - `core/src/script/plugin_loader.cpp`（Shadow-Copy `.dll` 到 `%TEMP%\vespera_shadow\` 后 `LoadLibraryW`，支持运行时 `reload()` 卸载旧 DLL 并加载新版本）
-   - `core/src/script/lua_host.cpp`（向 Lua 暴露 `vespera.memory`、`vespera.pointer_chain`、`vespera.watch`、`vespera.sync`、`vespera.log` 及 `on_tick` / `on_scene_change` 回调）
-3. 测试：
-   - `tests/test_script_sync.cpp`
-   - `tests/fixtures/sample_plugin.cpp`（编译为测试用插件 DLL，验证加载/Tick/热重载/卸载）
+   - `core/src/script/plugin_loader.cpp`（Shadow-Copy `.dll` 及同目录 `.pdb` 至唯一临时目录后 `LoadLibraryW`，附带 `vespera_adapter_abi_version()` ABI 校验，支持连续热重载且原文件无锁）
+   - `core/src/script/lua_host.cpp`（基于 Lua 5.4 + Sol2 暴露 `vespera.memory`、`vespera.pointer_chain`、`vespera.watch`、`vespera.sync`、`vespera.log` 及 `on_tick` / `on_scene_change` 回调；全部脚本调用经 `sol::protected_function` 故障隔离）
+3. 测试与论文级基准导出工具：
+   - `tests/fixtures/sample_plugin.cpp`（编译为独立测试插件 DLL，验证加载/ABI 校验/Tick/连续热重载/卸载）
    - `tests/fixtures/sample_adapter.lua`
+   - `tests/test_script_sync.cpp`
+   - `examples/script_sync_bench/main.cpp`（支持 `--csv <dir>` 自动产出 `scene_barrier_eval.csv` 与 `script_overhead.csv`）
 
 ### 验收标准 (Acceptance Criteria)
-- [ ] `StateSyncBus` 在两台模拟节点（通过 `LoopbackTransport` 连接）之间完成属性同步（如 `pos_x/pos_y/pos_z`）与过图屏障同步：Host 发起 `begin_scene_transition(2)` -> 双方进入 `Transitioning` -> 双方 `mark_local_scene_loaded(2)` -> 自动恢复 `InWorld`。
-- [ ] `HotReloadPluginLoader` 成功加载 `sample_plugin.dll`，原路径 DLL 文件在加载期间**不被系统文件锁占用**（可覆盖写入），调用 `reload()` 后新回调生效且无内存泄漏。
-- [ ] `LuaScriptHost` 成功执行 `sample_adapter.lua`：脚本内定义多级指针链、读取宿主进程测试变量、通过 `vespera.sync` 广播更新，且 Lua 运行时错误被捕获为 `Result::error` 不崩溃宿主。
+- [ ] `StateSyncBus` 在 **3 节点（Host + 2 Clients）** 拓扑下完成高频属性同步与 `SceneTransitionBarrier` 过图握手（`InWorld -> Transitioning -> WaitingForPeers -> InWorld`），并通过全部异常注入测试：
+  1. 非对称加载耗时（如 50ms vs 500ms）正常同步收敛；
+  2. 过图中途某 Client 掉线时，其余在线节点自动重算仲裁并恢复 `InWorld`，绝不死锁；
+  3. 某节点永久挂起超过 `transition_timeout_ms` 时触发安全 Abort 恢复，且滞后的过期 Epoch 报文被安全丢弃；
+  4. 在 M2 `LoopbackTransport` **10% 丢包 + 50±10ms 抖动**弱网下，3 节点过图收敛率 100%。
+- [ ] `HotReloadPluginLoader` 加载 `sample_plugin.dll` 期间原始 DLL 文件可被覆盖重写，ABI 版本不匹配时安全返回错误，连续执行 20 次 `reload()` 全部成功且无句柄/内存泄漏。
+- [ ] `LuaScriptHost` 成功运行 `sample_adapter.lua`（完成多级指针链解析、内存监控、属性与过图同步），且语法错误、运行时异常、`nil` 解引用均被隔离为 `Result` / 日志，宿主不崩溃。
+- [ ] 运行 `script_sync_bench.exe --csv out/bench_m3` 自动产出两份论文级 CSV：
+  1. `scene_barrier_eval.csv`：干净 / 5% 丢包 / 10% 丢包 / 断线异常 / 超时中止场景下的过图收敛耗时（p50/p95/p99）与无死锁恢复率；
+  2. `script_overhead.csv`：同等 4 级指针链 + MemoryWatcher + StateSync 发布任务下，**Native C++ `IGameAdapter`** vs **Lua Sol2 Adapter** 的单帧耗时（p50/p95/p99 μs）以及各自的热重载延迟（ms）。
+- [ ] `ctest --preset msvc-x64-release --output-on-failure`（M1 + M2 + M3 全量测试）在 `/W4 /WX` 下 100% 通过。
 
 ### 验证方法
-- 自动化：`ctest` 运行 `test_script_sync`，完整覆盖 `StateSyncBus` 过图状态机、C++ 插件 Shadow-Copy 热重载、Lua 绑定与错误隔离。
+- 自动化：`ctest` 全量通过；执行 `script_sync_bench.exe --csv out/bench_m3` 校验两份 CSV 产出完整、数值合理。
 
 ---
 
