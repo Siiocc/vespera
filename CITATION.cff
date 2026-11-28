@@ -1,0 +1,53 @@
+cff-version: 1.2.0
+title: "Vespera: A Non-Invasive Runtime Memory Probe and Multiplayer Retrofitting Architecture for Closed-Source 3D Games"
+message: "If you use Vespera or its benchmark dataset in your research, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: "Li"
+    given-names: "Siyuan"
+    affiliation: "China University of Mining and Technology"
+    email: "sii@cumt.edu.cn"
+version: "0.1.0"
+date-released: "2026-11-28"
+license: MIT
+repository-code: "https://github.com/Siiocc/vespera"
+url: "https://github.com/Siiocc/vespera"
+abstract: >-
+  A modular Windows x64 C++20 runtime engine for non-invasive memory probing and
+  cooperative multiplayer retrofitting in closed-source 3D games. Features an AVX2/SSE2
+  pattern scanner, a VAD-region read cache with SEH PAGE_GUARD re-arming, SafetyHook-based
+  DX11/OpenGL/tick hooks with InFlightGuard 7-step Clean Unload, a lock-free SPSC NetBridge
+  (ENet UDP and Steamworks P2P), an epoch-fenced SceneTransitionBarrier, and hot-reloadable
+  C++ DLL / Lua (Sol2) game adapters. Validated on unmodified Godot 4.3-stable at 300 FPS.
+keywords:
+  - 3D game engine
+  - binary instrumentation
+  - multiplayer retrofitting
+  - memory probe
+  - lock-free SPSC
+  - clean unload
+  - Godot 4
+  - C++20
+references:
+  - type: article
+    authors:
+      - family-names: "Li"
+        given-names: "Siyuan"
+        affiliation: "China University of Mining and Technology"
+        email: "sii@cumt.edu.cn"
+    title: "Efficient Dynamic Memory Identification and Multi-Level Pointer Chain Localization for Modern 3D Game Engines via CSR Graphs and Asymmetric Bidirectional Pruning"
+    year: 2026
+    month: 11
+    doi: "10.5281/zenodo.24587442"
+    url: "https://doi.org/10.5281/zenodo.24587442"
+  - type: software
+    authors:
+      - family-names: "Li"
+        given-names: "Siyuan"
+        affiliation: "China University of Mining and Technology"
+        email: "sii@cumt.edu.cn"
+    title: "mem-pointer-lab"
+    year: 2026
+    month: 11
+    doi: "10.5281/zenodo.24586921"
+    url: "https://github.com/Siiocc/mem-pointer-lab"
