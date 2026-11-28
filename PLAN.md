@@ -123,31 +123,37 @@
 
 ---
 
-## Milestone 4 (M4): 注入载体、渲染/逻辑挂载与双开靶机联机 Demo
+## Milestone 4 (M4): 注入载体、渲染/逻辑挂载、双开靶机联机与端到端论文评测
 
 ### 输入前提与依赖
-- 依赖 M1–M3 全部核心库与后端。
-- 参照 `SPEC.md` 第 4 节（`DllMain` 与 Clean Unload 完整生命周期）。
+- 依赖 M1–M3 全部核心库、网络后端与脚本/插件宿主（`/W4 /WX`、C++20、零全局业务单例）。
+- 参照 `SPEC.md` 第 4 节（`DllMain` 无 Loader Lock 初始化与 7 步 Clean Unload 完整生命周期）。
 
 ### 待实现文件列表
 1. 核心总控与注入载体：
-   - `include/vespera/core/runtime.hpp`、`core/src/runtime.cpp`（组装 Memory / Hook / NetBridge / SyncBus / PluginLoader / LuaHost，读取同目录 `vespera.toml` 或 `vespera.json` 配置）
-   - `runtime_dll/CMakeLists.txt`、`runtime_dll/src/dll_main.cpp`（严格遵守无 Loader Lock 初始化 + `END` 热键触发 Clean Unload + `FreeLibraryAndExitThread`）
-2. 渲染与逻辑帧挂载后端：
-   - `backends/hook_render/dx11_frame_host.cpp`（Dummy SwapChain 获取 `IDXGISwapChain::Present` VTable 地址并安全挂载 `IFrameLoopHost`）
-   - `backends/hook_render/generic_tick_host.cpp`（通过特征码/导出函数地址直接挂载目标游戏主循环，同时附带 Unity `PlayerLoop` 挂载模板注释）
-3. 注入工具：
-   - `tools/injector/main.cpp`（支持 `vespera_injector.exe --pid <pid> --dll vespera_runtime.dll`，采用 `VirtualAllocEx` + `WriteProcessMemory` + `CreateRemoteThread(LoadLibraryW)` 并校验注入结果）
-4. 端到端联机靶机与适配器：
-   - `examples/dummy_game/main.cpp`（独立 60Hz 循环的 Win32 控制台/窗口靶机：持有 3 级堆指针指向 `PlayerState { float x, y, z; uint32_t scene_id; }`，支持键盘 WASD 移动、按 `N` 切换场景、打印本地与远端镜像坐标）
-   - `plugins/dummy_coop/`（针对 `dummy_game.exe` 的适配器：特征码定位全局指针 -> 监控本地坐标与 `scene_id` -> 通过 ENet/Steam 同步至另一实例并写入远端玩家槽位）
+   - `include/vespera/core/runtime.hpp`、`core/src/runtime.cpp`（组装 `LocalMemoryAccessor`、`MemoryWatcher`、`HookManager`、`IFrameLoopHost`、`ITransport`、`NetBridge`、`StateSyncBus`、`HotReloadPluginLoader` / `LuaScriptHost`；支持从 `VESPERA_CONFIG` 环境变量或同目录 `vespera.ini` 读取轻量键值配置，内置每帧 Hook 开销 `LatencySampler` 遥测）
+   - `runtime_dll/CMakeLists.txt`、`runtime_dll/src/dll_main.cpp`（`DLL_PROCESS_ATTACH` 内严禁 `std::thread`/日志/网络，仅 `DisableThreadLibraryCalls` + Win32 `CreateThread`；支持 `END` 热键与命名事件 `Local\VesperaShutdown_<pid>` 触发严格 7 步 Clean Unload 并以 `FreeLibraryAndExitThread` 退出）
+2. 渲染与通用帧循环挂载后端（`backends/hook_render/`）：
+   - `backends/hook_render/CMakeLists.txt`（目标 `vespera_hook_render` / `vespera::hook_render`，链接 `d3d11`、`dxgi`）
+   - `backends/hook_render/include/vespera/hook/dx11_frame_host.hpp` & `src/dx11_frame_host.cpp`（创建临时隐藏窗口 + Dummy `D3D11CreateDeviceAndSwapChain`，支持硬件设备不可用时回退 `D3D_DRIVER_TYPE_WARP`；提取 `IDXGISwapChain::Present` VTable 槽位后先销毁临时对象再挂载 `HookManager`，Detour 入口强制使用 `InFlightGuard`）
+   - `backends/hook_render/include/vespera/hook/generic_tick_host.hpp` & `src/generic_tick_host.cpp`（支持按模块导出符号或特征码直接 Hook 宿主主循环函数，附带 Unity `PlayerLoop` / `UnityPlayer.dll` 挂载接入模板注释）
+3. 注入与远程卸载工具（`tools/injector/`）：
+   - `tools/injector/CMakeLists.txt`、`tools/injector/main.cpp`（支持 `vespera_injector.exe --pid <pid> --dll <path>` 注入与 `--pid <pid> --unload [--timeout-ms 5000]` 触发命名事件并校验模块卸载完成，附带 `--check-loaded --pid <pid> --module vespera_runtime.dll` 模块存在性检查）
+4. 端到端联机靶机与双形态适配器：
+   - `examples/dummy_game/main.cpp`（独立 60Hz Win32 靶机：维护 3 级堆指针指向 `PlayerState { float x, y, z; uint32_t scene_id; }` 与 `RemotePlayerState` 槽位；导出/标注可特征码扫描的 `dummy_game_tick()`；支持交互模式 WASD/`N` 切图以及无头自动化模式 `--headless --role host|client --script-input --log <file> --metrics-csv <file>` 输出本地/远端坐标、场景状态、心跳与每帧耗时统计）
+   - `plugins/dummy_coop/`：同时提供 **C++ 原生插件 `dummy_coop.dll`** 与 **等价 Lua 脚本 `dummy_coop.lua`**，均通过特征码/多级指针链定位 `dummy_game.exe` 的本地与远端槽位，完成实时 3D 坐标同步与过图同步，并在 `on_detach()` / 卸载时彻底注销所有注册项
+5. 测试与论文级端到端验证：
+   - `tests/test_runtime.cpp`（覆盖配置解析、`Dx11FrameHost` 在 WARP SwapChain 上的真实 `Present` 劫持/回调/卸载、`GenericTickHost`、`RuntimeContext` 启停闭环）
+   - `tests/e2e_smoke.ps1`（端到端冒烟与论文评测脚本：自动双开联机验证 + 对比无注入/C++插件/Lua脚本帧开销 + 连续多次注入/Clean Unload 零崩溃压测，导出 `out/bench_m4/e2e_frame_overhead.csv` 与 `out/bench_m4/clean_unload_stress.csv`）
 
 ### 验收标准 (Acceptance Criteria)
-- [ ] 编译产出 `vespera_runtime.dll`、`vespera_injector.exe`、`dummy_game.exe`、`dummy_coop.dll`。
-- [ ] **双开联机验证**：启动两个 `dummy_game.exe` 实例（Host 与 Client），使用 `vespera_injector.exe` 分别注入 `vespera_runtime.dll`：
-  1. 在 Host 端按 WASD 移动，Client 端实时显示同步后的远端坐标（延迟 < 30ms）。
-  2. Host 端按 `N` 切换场景，触发 `SceneTransitionBarrier`，两端协调完成过图并恢复同步。
-- [ ] **Clean Unload 验证**：在 `dummy_game.exe` 运行期间按下卸载热键（`END`），日志完整记录卸载 7 步流程，`vespera_runtime.dll` 从进程模块列表中消失，**`dummy_game.exe` 继续正常运行不崩溃**，且支持再次重新注入。
+- [ ] 全量编译产出 `vespera_runtime.dll`、`vespera_injector.exe`、`dummy_game.exe`、`dummy_coop.dll`、`dummy_coop.lua` 以及所有单元测试，`/W4 /WX` 零错误零警告。
+- [ ] `test_runtime` 通过（含真实 `D3D11 WARP` `IDXGISwapChain::Present` 挂载、回调触发与安全摘除）。
+- [ ] **双开联机验证（C++ 插件与 Lua 脚本均通过）**：启动两个 `dummy_game.exe`（Host 与 Client），注入 `vespera_runtime.dll`：
+  1. Host 移动坐标后，Client 远端槽位实时同步更新（本机同步延迟 < 30ms）；
+  2. Host 发起切图后，触发 `SceneTransitionBarrier` 协调过图并恢复同步。
+- [ ] **Clean Unload 连续压测**：在持续运行的 `dummy_game.exe` 上连续执行 **至少 30 次（默认脚本支持 `--cycles 50`）**“注入 `vespera_runtime.dll` -> 挂载并稳定运行若干帧 -> 触发 Clean Unload -> 校验 DLL 从进程模块列表彻底消失 -> 校验 `dummy_game.exe` 持续存活无崩溃”，成功率 100%。
+- [ ] `tests/e2e_smoke.ps1` 自动产出两份论文级 CSV（`out/bench_m4/e2e_frame_overhead.csv` 与 `out/bench_m4/clean_unload_stress.csv`），且全部 `ctest` 与 `e2e_smoke.ps1` 退出码均为 `0`。
 
 ### 验证方法
-- 编写 PowerShell 自动化冒烟脚本 `tests/e2e_smoke.ps1`：自动启动两个 `dummy_game.exe`（支持 `--headless --script-input` 参数自动移动与切图），调用 `vespera_injector.exe` 注入，校验两端日志出现远端坐标同步与 Clean Unload 成功记录后返回退出码 `0`。
+- 自动化：`ctest --preset msvc-x64-release --output-on-failure`（M1–M4 全部通过）；执行 `powershell -ExecutionPolicy Bypass -File tests/e2e_smoke.ps1` 完成双开联机、帧开销对比与 Clean Unload 连续压测。
