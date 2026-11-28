@@ -35,6 +35,9 @@ add_library(vespera_core STATIC
     src/net/metrics.cpp
     src/net/transport_loopback.cpp
     src/net/net_bridge.cpp
+    src/net/sync_bus.cpp
+    src/script/plugin_loader.cpp
+    src/script/lua_host.cpp
 
     ${PROJECT_SOURCE_DIR}/include/vespera/core/result.hpp
     ${PROJECT_SOURCE_DIR}/include/vespera/core/spsc_queue.hpp
@@ -51,7 +54,11 @@ add_library(vespera_core STATIC
     ${PROJECT_SOURCE_DIR}/include/vespera/net/metrics.hpp
     ${PROJECT_SOURCE_DIR}/include/vespera/net/transport.hpp
     ${PROJECT_SOURCE_DIR}/include/vespera/net/loopback_transport.hpp
-    ${PROJECT_SOURCE_DIR}/include/vespera/net/net_bridge.hpp)
+    ${PROJECT_SOURCE_DIR}/include/vespera/net/net_bridge.hpp
+    ${PROJECT_SOURCE_DIR}/include/vespera/net/sync_bus.hpp
+    ${PROJECT_SOURCE_DIR}/include/vespera/script/game_adapter.hpp
+    ${PROJECT_SOURCE_DIR}/include/vespera/script/plugin_loader.hpp
+    ${PROJECT_SOURCE_DIR}/include/vespera/script/lua_host.hpp)
 add_library(vespera::core ALIAS vespera_core)
 
 target_include_directories(vespera_core PUBLIC
@@ -59,5 +66,9 @@ target_include_directories(vespera_core PUBLIC
 target_compile_features(vespera_core PUBLIC cxx_std_20)
 target_link_libraries(vespera_core
     PUBLIC  spdlog::spdlog
-    PRIVATE vespera_hook_safetyhook vespera::compile_options)
+    PRIVATE vespera_hook_safetyhook vespera::sol2 vespera::compile_options)
 set_target_properties(vespera_core PROPERTIES FOLDER "vespera")
+# sol2 is heavy: give lua_host.cpp big-object support.
+if(MSVC)
+    set_source_files_properties(src/script/lua_host.cpp PROPERTIES COMPILE_OPTIONS "/bigobj")
+endif()

@@ -28,3 +28,23 @@ target_link_libraries(test_hook PRIVATE vespera_test_targets)
 
 vespera_add_test(test_net    test_net.cpp)
 target_link_libraries(test_net PRIVATE vespera::net_enet)
+
+# --- M3: script / sync ------------------------------------------------------
+# Sample IGameAdapter plugin DLLs (v1, v2 and a wrong-ABI variant).
+function(vespera_add_sample_plugin target output_name)
+    add_library(${target} SHARED fixtures/sample_plugin.cpp fixtures/sample_host_block.hpp)
+    target_link_libraries(${target} PRIVATE vespera::core vespera::compile_options)
+    target_compile_definitions(${target} PRIVATE ${ARGN})
+    set_target_properties(${target} PROPERTIES OUTPUT_NAME ${output_name} FOLDER "vespera/tests")
+endfunction()
+vespera_add_sample_plugin(vespera_sample_plugin        sample_plugin        VESPERA_SAMPLE_VERSION=1)
+vespera_add_sample_plugin(vespera_sample_plugin_v2     sample_plugin_v2     VESPERA_SAMPLE_VERSION=2)
+vespera_add_sample_plugin(vespera_sample_plugin_badabi sample_plugin_badabi VESPERA_SAMPLE_VERSION=1 VESPERA_SAMPLE_BAD_ABI)
+
+vespera_add_test(test_script_sync test_script_sync.cpp)
+target_compile_definitions(test_script_sync PRIVATE
+    VESPERA_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+target_include_directories(test_script_sync PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# Plugins are loaded at runtime from the test executable's directory.
+add_dependencies(test_script_sync vespera_sample_plugin vespera_sample_plugin_v2 vespera_sample_plugin_badabi
+                 vespera_test_targets)
