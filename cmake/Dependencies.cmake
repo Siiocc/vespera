@@ -1,7 +1,7 @@
 # Vespera third-party dependencies (FetchContent, pinned tags).
 #
 # M1 scope: safetyhook (+ Zydis/Zycore), spdlog, Catch2 v3.
-# M2 scope: enet. Steamworks is an optional local SDK (cmake/FindSteamworks.cmake).
+# M2 scope: enet. M3 scope: lua 5.4.7 + sol2 v3.5.0. Steamworks is an optional local SDK (cmake/FindSteamworks.cmake).
 # Later milestones add lua / sol2 here.
 
 include(FetchContent)
@@ -75,6 +75,45 @@ if(TARGET enet)
         target_compile_definitions(enet PRIVATE _WINSOCK_DEPRECATED_NO_WARNINGS _CRT_SECURE_NO_WARNINGS)
     endif()
 endif()
+
+# --- Lua 5.4.7 (M3: script host) --------------------------------------------
+# The official tarball has no CMakeLists.txt (MakeAvailable then only
+# downloads): its library sources are built into `lua_static` here.
+# Third-party ANSI C: never gets vespera::compile_options.
+FetchContent_Declare(lua
+    URL      https://www.lua.org/ftp/lua-5.4.7.tar.gz
+    URL_HASH SHA256=9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30
+    DOWNLOAD_EXTRACT_TIMESTAMP ON)
+
+# --- sol2 v3.5.0 (M3: C++ <-> Lua binding, header-only) ---------------------
+# SOURCE_SUBDIR points at a folder without CMakeLists.txt so sol2's own CMake
+# project (and its bundled Lua build) is never added; we wrap the headers.
+FetchContent_Declare(sol2
+    GIT_REPOSITORY https://github.com/ThePhD/sol2.git
+    GIT_TAG        v3.5.0
+    GIT_SHALLOW    ON
+    SOURCE_SUBDIR  _vespera_headers_only_)
+
+FetchContent_MakeAvailable(lua sol2)
+
+file(GLOB _vsp_lua_sources CONFIGURE_DEPENDS "${lua_SOURCE_DIR}/src/*.c")
+list(FILTER _vsp_lua_sources EXCLUDE REGEX "/(lua|luac|onelua)\.c$")
+add_library(lua_static STATIC ${_vsp_lua_sources})
+target_include_directories(lua_static PRIVATE "${lua_SOURCE_DIR}/src")
+set_target_properties(lua_static PROPERTIES
+    INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${lua_SOURCE_DIR}/src"
+    INTERFACE_INCLUDE_DIRECTORIES "${lua_SOURCE_DIR}/src"
+    FOLDER "third_party")
+if(MSVC)
+    target_compile_options(lua_static PRIVATE /w)
+    target_compile_definitions(lua_static PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
+add_library(vespera_sol2 INTERFACE)
+add_library(vespera::sol2 ALIAS vespera_sol2)
+target_include_directories(vespera_sol2 SYSTEM INTERFACE "${sol2_SOURCE_DIR}/include")
+target_compile_definitions(vespera_sol2 INTERFACE SOL_ALL_SAFETIES_ON=1)
+target_link_libraries(vespera_sol2 INTERFACE lua_static)
 
 # --- Catch2 v3 (tests only) -------------------------------------------------
 if(VESPERA_BUILD_TESTS)

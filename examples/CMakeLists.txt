@@ -1,1 +1,2 @@
 add_subdirectory(net_echo_cli)
+add_subdirectory(script_sync_bench)
