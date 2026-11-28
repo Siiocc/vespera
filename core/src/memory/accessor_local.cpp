@@ -5,6 +5,8 @@
 #include "../common/seh_guard.h"
 #include "vespera/memory/accessor.hpp"
 
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -13,15 +15,24 @@ namespace {
 
 enum class Access { Read, Write };
 
-// Verifies with VirtualQuery that every page of [addr, addr+len) is committed
-// and has the requested access. Sets `touches_code` when any page is executable.
-Result<void> validate_range(Address addr, std::size_t len, Access access, bool* touches_code) {
+// Cheap address-space checks shared by reads and writes (no syscall).
+Result<void> check_user_range(Address addr, std::size_t len) {
     if (addr < detail::kNullPageLimit) {
         return make_error(ErrorCode::NullPointerDereference, "null page access");
     }
     if (detail::range_wraps(addr, len) || addr + len - 1 > detail::kMaxUserAddress) {
         return make_error(ErrorCode::OutOfBounds, "range outside user address space");
     }
+    return {};
+}
+
+// Verifies with VirtualQuery that every page of [addr, addr+len) is committed
+// and has the requested access. Sets `touches_code` when any page is executable.
+// On success `span_out` (optional) receives the contiguous run of validated
+// regions [first region base, last region end), which covers the range.
+// The caller must have passed check_user_range first.
+Result<void> validate_range(Address addr, std::size_t len, Access access, bool* touches_code,
+                            Address* span_begin = nullptr, Address* span_end = nullptr) {
     Address cursor = addr;
     const Address end = addr + len;
     while (cursor < end) {
@@ -40,9 +51,28 @@ Result<void> validate_range(Address addr, std::size_t len, Access access, bool* 
         if (region_end <= cursor) {
             return make_error(ErrorCode::InternalError, "VirtualQuery made no progress");
         }
+        if (span_begin != nullptr && cursor == addr) {
+            *span_begin = reinterpret_cast<Address>(mbi.BaseAddress);
+        }
         cursor = region_end;
     }
+    if (span_end != nullptr) {
+        *span_end = cursor;
+    }
     return {};
+}
+
+// A guard page consumed by a stale-cache read is re-armed, so the owner of the
+// page (stack growth, a game's own tripwire) still sees its one-shot fault.
+void rearm_guard_page(Address fault_addr) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (fault_addr == 0 ||
+        ::VirtualQuery(reinterpret_cast<LPCVOID>(fault_addr), &mbi, sizeof(mbi)) == 0 ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) != 0 || (mbi.Protect & PAGE_NOACCESS) != 0) {
+        return;
+    }
+    DWORD old = 0;
+    ::VirtualProtect(reinterpret_cast<LPVOID>(fault_addr), 1, mbi.Protect | PAGE_GUARD, &old);
 }
 
 Result<HMODULE> find_module(std::string_view module_name) {
@@ -88,16 +118,87 @@ Result<HMODULE> find_module(std::string_view module_name) {
 
 } // namespace
 
+bool LocalMemoryAccessor::cache_contains(Address addr, std::size_t len) const noexcept {
+    const Address last = addr + len - 1; // len >= 1, range checked: no wrap
+    std::shared_lock lock(cache_mutex_);
+    for (const CachedSpan& span : cache_) {
+        if (addr >= span.begin && last < span.end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void LocalMemoryAccessor::cache_insert(Address begin, Address end) const noexcept {
+    if (end <= begin) {
+        return;
+    }
+    std::unique_lock lock(cache_mutex_);
+    for (CachedSpan& span : cache_) {
+        if (span.begin == begin) { // same region queried again: refresh its extent
+            span.end = end;
+            return;
+        }
+    }
+    cache_[cache_next_] = CachedSpan{begin, end};
+    cache_next_ = (cache_next_ + 1) % kReadCacheSize;
+}
+
+void LocalMemoryAccessor::cache_evict_overlapping(Address addr, std::size_t len) const noexcept {
+    const Address last = addr + len - 1;
+    std::unique_lock lock(cache_mutex_);
+    for (CachedSpan& span : cache_) {
+        if (span.end > span.begin && addr < span.end && last >= span.begin) {
+            span = CachedSpan{};
+        }
+    }
+}
+
+void LocalMemoryAccessor::clear_read_cache() const noexcept {
+    std::unique_lock lock(cache_mutex_);
+    cache_.fill(CachedSpan{});
+    cache_next_ = 0;
+}
+
+uint64_t LocalMemoryAccessor::read_cache_hits() const noexcept {
+    return cache_hits_.load(std::memory_order_relaxed);
+}
+
+uint64_t LocalMemoryAccessor::read_cache_misses() const noexcept {
+    return cache_misses_.load(std::memory_order_relaxed);
+}
+
 Result<void> LocalMemoryAccessor::read_bytes(Address addr, std::span<std::byte> out) const {
     if (out.empty()) {
         return {};
     }
-    if (auto valid = validate_range(addr, out.size(), Access::Read, nullptr); !valid) {
+    if (auto valid = check_user_range(addr, out.size()); !valid) {
         return valid;
     }
-    // The page may still be freed/decommitted between the check and the copy:
-    // the SEH guard turns that race into AccessDenied instead of a crash.
-    if (vsp_seh_memcpy(out.data(), reinterpret_cast<const void*>(addr), out.size()) == 0) {
+    // Fast path: the range lies inside a span VirtualQuery already reported
+    // readable. Slow path: validate (refusing guard / no-access / uncommitted
+    // pages before touching them) and remember the validated span.
+    if (cache_contains(addr, out.size())) {
+        cache_hits_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        cache_misses_.fetch_add(1, std::memory_order_relaxed);
+        Address span_begin = 0;
+        Address span_end = 0;
+        if (auto valid = validate_range(addr, out.size(), Access::Read, nullptr, &span_begin, &span_end); !valid) {
+            return valid;
+        }
+        cache_insert(span_begin, span_end);
+    }
+    // The page may be freed / decommitted / re-protected after validation (or
+    // after it was cached): the SEH guard turns that into AccessDenied instead
+    // of a crash, and the stale span is dropped.
+    unsigned long code = 0;
+    uintptr_t fault_addr = 0;
+    if (vsp_seh_memcpy_ex(out.data(), reinterpret_cast<const void*>(addr), out.size(), &code, &fault_addr) == 0) {
+        cache_evict_overlapping(addr, out.size());
+        if (code == static_cast<unsigned long>(EXCEPTION_GUARD_PAGE)) {
+            rearm_guard_page(static_cast<Address>(fault_addr));
+        }
         return make_error(ErrorCode::AccessDenied, "access violation during read");
     }
     return {};
@@ -106,6 +207,9 @@ Result<void> LocalMemoryAccessor::read_bytes(Address addr, std::span<std::byte> 
 Result<void> LocalMemoryAccessor::write_bytes(Address addr, std::span<const std::byte> data) {
     if (data.empty()) {
         return {};
+    }
+    if (auto valid = check_user_range(addr, data.size()); !valid) {
+        return valid;
     }
     bool touches_code = false;
     if (auto valid = validate_range(addr, data.size(), Access::Write, &touches_code); !valid) {
