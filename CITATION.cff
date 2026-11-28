@@ -7,7 +7,8 @@ authors:
     given-names: "Siyuan"
     affiliation: "China University of Mining and Technology"
     email: "sii@cumt.edu.cn"
-version: "0.1.0"
+version: "0.1.1"
+doi: "10.5281/zenodo.24630217"
 date-released: "2026-11-28"
 license: MIT
 repository-code: "https://github.com/Siiocc/vespera"
