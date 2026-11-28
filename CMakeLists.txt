@@ -76,8 +76,21 @@ if(MSVC)
     endif()
 endif()
 
+# M4 deliverables (runtime DLL, injector, dummy_game, dummy_coop adapters)
+# share one output directory: <build>/bin/<config>/.
+set(VESPERA_BIN_DIR "${CMAKE_BINARY_DIR}/bin")
+function(vespera_put_in_bin target)
+    set_target_properties(${target} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${VESPERA_BIN_DIR}"
+        LIBRARY_OUTPUT_DIRECTORY "${VESPERA_BIN_DIR}"
+        ARCHIVE_OUTPUT_DIRECTORY "${VESPERA_BIN_DIR}/lib")
+endfunction()
+
 add_subdirectory(core)
 add_subdirectory(backends)
+add_subdirectory(runtime_dll)
+add_subdirectory(tools/injector)
+add_subdirectory(plugins/dummy_coop)
 
 if(VESPERA_BUILD_EXAMPLES)
     add_subdirectory(examples)
