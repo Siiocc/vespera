@@ -1,0 +1,7 @@
+scenario,trials,committed,aborted,deadlocks,conv_p50_us,conv_p95_us,conv_p99_us,conv_max_us,stale_dropped,recovery_commits
+clean,50,50,0,0,114000.0,152000.0,152000.0,152000.0,0,0
+loss5_delay20,50,50,0,0,189000.0,256000.0,282000.0,282000.0,0,0
+loss10_delay50,50,50,0,0,314000.0,531000.0,561000.0,561000.0,0,0
+asymmetric_load,50,50,0,0,502000.0,502000.0,502000.0,502000.0,0,0
+peer_disconnect_mid_transition,50,50,0,0,150000.0,154000.0,154000.0,154000.0,0,0
+timeout_abort_recovery,50,0,50,0,2025000.0,2027000.0,2027000.0,2027000.0,50,50

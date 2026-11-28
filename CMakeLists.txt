@@ -91,6 +91,7 @@ add_subdirectory(backends)
 add_subdirectory(runtime_dll)
 add_subdirectory(tools/injector)
 add_subdirectory(plugins/dummy_coop)
+add_subdirectory(plugins/godot4_coop)
 
 if(VESPERA_BUILD_EXAMPLES)
     add_subdirectory(examples)

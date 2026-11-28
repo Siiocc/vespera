@@ -634,6 +634,98 @@ TEST_CASE("LocalMemoryAccessor rejects invalid addresses without crashing", "[me
     }
 }
 
+TEST_CASE("LocalMemoryAccessor caches read validation without losing crash safety", "[memory][accessor][cache]") {
+    LocalMemoryAccessor local;
+    const std::size_t pg = page_size();
+
+    SECTION("repeated reads of one region hit the cache") {
+        VirtualBlock block(2 * pg, PAGE_READWRITE);
+        *reinterpret_cast<int*>(block.base) = 7;
+        REQUIRE(local.read<int>(block.addr()).value() == 7);
+        const uint64_t misses = local.read_cache_misses();
+        for (int i = 0; i < 100; ++i) {
+            REQUIRE(local.read<int>(block.addr(static_cast<std::size_t>(i) * 16)).value() ==
+                    (i == 0 ? 7 : 0));
+        }
+        REQUIRE(local.read<uint64_t>(block.addr(pg - 4)).has_value()); // spans both pages, same region
+        REQUIRE(local.read_cache_misses() == misses);
+        REQUIRE(local.read_cache_hits() >= 101);
+    }
+    SECTION("freed after caching -> AccessDenied, span evicted") {
+        void* p = ::VirtualAlloc(nullptr, pg, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        REQUIRE(p != nullptr);
+        const auto a = reinterpret_cast<Address>(p);
+        REQUIRE(local.read<int>(a).has_value());
+        ::VirtualFree(p, 0, MEM_RELEASE);
+        REQUIRE(local.read<int>(a).code() == ErrorCode::AccessDenied); // stale hit, SEH fallback
+        const uint64_t misses = local.read_cache_misses();
+        REQUIRE(local.read<int>(a).code() == ErrorCode::AccessDenied); // re-validated
+        REQUIRE(local.read_cache_misses() == misses + 1);
+    }
+    SECTION("re-protected to PAGE_NOACCESS after caching") {
+        VirtualBlock block(pg, PAGE_READWRITE);
+        REQUIRE(local.read<int>(block.addr()).has_value());
+        DWORD old = 0;
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_NOACCESS, &old));
+        REQUIRE(local.read<int>(block.addr()).code() == ErrorCode::AccessDenied);
+        REQUIRE(local.read<int>(block.addr()).code() == ErrorCode::AccessDenied);
+    }
+    SECTION("re-protected to PAGE_GUARD after caching keeps the guard armed") {
+        VirtualBlock block(pg, PAGE_READWRITE);
+        REQUIRE(local.read<int>(block.addr()).has_value());
+        DWORD old = 0;
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE | PAGE_GUARD, &old));
+        REQUIRE(local.read<int>(block.addr()).code() == ErrorCode::AccessDenied); // stale: guard fires, re-armed
+        MEMORY_BASIC_INFORMATION mbi{};
+        REQUIRE(::VirtualQuery(block.base, &mbi, sizeof(mbi)) != 0);
+        REQUIRE((mbi.Protect & PAGE_GUARD) != 0);
+        REQUIRE(local.read<int>(block.addr()).code() == ErrorCode::AccessDenied); // VirtualQuery refusal
+        REQUIRE(::VirtualQuery(block.base, &mbi, sizeof(mbi)) != 0);
+        REQUIRE((mbi.Protect & PAGE_GUARD) != 0);
+    }
+    SECTION("clear_read_cache forces VirtualQuery-exact refusal") {
+        VirtualBlock block(pg, PAGE_READWRITE);
+        REQUIRE(local.read<int>(block.addr()).has_value());
+        local.clear_read_cache();
+        DWORD old = 0;
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE | PAGE_GUARD, &old));
+        REQUIRE(local.read<int>(block.addr()).code() == ErrorCode::AccessDenied);
+        MEMORY_BASIC_INFORMATION mbi{};
+        REQUIRE(::VirtualQuery(block.base, &mbi, sizeof(mbi)) != 0);
+        REQUIRE((mbi.Protect & PAGE_GUARD) != 0);
+    }
+    SECTION("cached reads never make writes skip validation") {
+        VirtualBlock block(pg, PAGE_READWRITE);
+        *reinterpret_cast<int*>(block.base) = 55;
+        REQUIRE(local.read<int>(block.addr()).value() == 55);
+        DWORD old = 0;
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_READONLY, &old));
+        REQUIRE(local.write<int>(block.addr(), 1).code() == ErrorCode::AccessDenied);
+        REQUIRE(local.read<int>(block.addr()).value() == 55);
+    }
+    SECTION("cache holds more spans than slots without losing correctness") {
+        std::vector<std::unique_ptr<VirtualBlock>> blocks;
+        for (std::size_t i = 0; i < LocalMemoryAccessor::kReadCacheSize * 2; ++i) {
+            blocks.push_back(std::make_unique<VirtualBlock>(pg, PAGE_READWRITE));
+            *reinterpret_cast<std::size_t*>(blocks.back()->base) = i;
+        }
+        for (int round = 0; round < 3; ++round) {
+            for (std::size_t i = 0; i < blocks.size(); ++i) {
+                REQUIRE(local.read<std::size_t>(blocks[i]->addr()).value() == i);
+            }
+        }
+    }
+    SECTION("copies start with an empty cache") {
+        VirtualBlock block(pg, PAGE_READWRITE);
+        REQUIRE(local.read<int>(block.addr()).has_value());
+        LocalMemoryAccessor copy = local;
+        DWORD old = 0;
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE | PAGE_GUARD, &old));
+        REQUIRE(copy.read<int>(block.addr()).code() == ErrorCode::AccessDenied);
+        REQUIRE(copy.read_cache_hits() == 0);
+    }
+}
+
 TEST_CASE("LocalMemoryAccessor module and region queries", "[memory][accessor]") {
     LocalMemoryAccessor local;
     auto main_base = local.get_module_base("");

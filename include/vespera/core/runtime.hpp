@@ -12,7 +12,8 @@
 //   [net]     backend=enet|steam  role=host|client  bind_address  port
 //             connect  steam_app_id=480  pump_on_game_thread=false
 //             transition_timeout_ms=5000
-//   [hook]    hook_mode=generic_tick|dx11  hook_module  hook_symbol  hook_pattern
+//   [hook]    hook_mode=generic_tick|dx11|opengl  hook_module  hook_symbol  hook_pattern
+//             (opengl: hook_symbol = wglSwapBuffers (default) | SwapBuffers)
 //   [script]  plugin_dll  lua_script
 //   [runtime] log_file  enable_hotkey=true
 //
@@ -38,6 +39,8 @@
 // destroying the context is step 6; the runtime DLL performs step 7
 // (FreeLibraryAndExitThread) only when shutdown() reported quiescence.
 //
+// Lua scripts see the global integer VESPERA_IS_HOST (1 = role host, 0 = client).
+//
 // Transports and frame hosts live in backend libraries that depend on
 // vespera_core, so they are supplied through RuntimeFactories.
 
@@ -61,7 +64,7 @@ namespace vespera {
 
 enum class NetBackendKind : uint8_t { Enet, Steam };
 enum class NetRole : uint8_t { Host, Client };
-enum class HookMode : uint8_t { GenericTick, Dx11 };
+enum class HookMode : uint8_t { GenericTick, Dx11, OpenGl };
 
 [[nodiscard]] std::string_view to_string(NetBackendKind v) noexcept;
 [[nodiscard]] std::string_view to_string(NetRole v) noexcept;
@@ -80,7 +83,7 @@ struct RuntimeConfig {
     // [hook]
     HookMode hook_mode{HookMode::GenericTick};
     std::string hook_module;  // UTF-8, empty = main executable
-    std::string hook_symbol;  // exported void(__cdecl*)() game-loop function
+    std::string hook_symbol;  // generic_tick: exported void(__cdecl*)() loop; opengl: swap function
     std::string hook_pattern; // IDA-style signature of that function
     // [script]
     std::filesystem::path plugin_dll;

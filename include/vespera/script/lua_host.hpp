@@ -20,6 +20,7 @@
 //   vespera.sync.scene_state() -> "InWorld" | "Transitioning" | "WaitingForPeers"
 //   vespera.sync.epoch() -> integer
 //   vespera.log.info/warn/error(msg)
+//   vespera.time_us() -> integer  (monotonic QPC microseconds, cross-process comparable)
 //   vespera.on_tick(fn(frame_index, delta_seconds))
 //   vespera.on_scene_change(fn(kind, epoch, scene_id))   kind = "begin"|"committed"|"aborted"
 // Addresses are Lua integers. Numbers written by write_* / publish_* are

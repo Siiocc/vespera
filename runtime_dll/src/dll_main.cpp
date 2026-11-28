@@ -28,6 +28,7 @@
 #include "vespera/core/runtime.hpp"
 #include "vespera/hook/dx11_frame_host.hpp"
 #include "vespera/hook/generic_tick_host.hpp"
+#include "vespera/hook/opengl_frame_host.hpp"
 #include "vespera/net/enet_transport.hpp"
 #if defined(VESPERA_HAS_STEAM)
 #include "vespera/net/steam_p2p_transport.hpp"
@@ -96,6 +97,13 @@ vespera::RuntimeFactories make_factories() {
         if (cfg.hook_mode == vespera::HookMode::Dx11) {
             return std::unique_ptr<vespera::hook::IFrameLoopHost>(
                 std::make_unique<vespera::hook::Dx11FrameHost>(vespera::hook::Dx11FrameHostConfig{}, &logger));
+        }
+        if (cfg.hook_mode == vespera::HookMode::OpenGl) {
+            vespera::hook::OpenGlFrameHostConfig oc;
+            oc.target = cfg.hook_symbol == "SwapBuffers" ? vespera::hook::OpenGlSwapTarget::Gdi32SwapBuffers
+                                                         : vespera::hook::OpenGlSwapTarget::WglSwapBuffers;
+            return std::unique_ptr<vespera::hook::IFrameLoopHost>(
+                std::make_unique<vespera::hook::OpenGlFrameHost>(oc, &logger));
         }
         vespera::hook::GenericTickConfig gc{cfg.hook_module, cfg.hook_symbol, cfg.hook_pattern};
         return std::unique_ptr<vespera::hook::IFrameLoopHost>(

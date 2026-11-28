@@ -1,0 +1,4 @@
+mode,frames,tick_p50_us,tick_p95_us,tick_p99_us,tick_max_us,tick_mean_us,adapter_loc
+uninjected_baseline,300,1.100,3.200,4.900,18.200,1.637,0
+injected_cpp_adapter,300,26.800,65.000,81.500,150.000,34.680,120
+injected_lua_adapter,301,55.900,99.100,133.000,179.700,62.424,68

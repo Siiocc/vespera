@@ -1,3 +1,4 @@
 add_subdirectory(net_echo_cli)
 add_subdirectory(script_sync_bench)
 add_subdirectory(dummy_game)
+add_subdirectory(memory_hook_bench)

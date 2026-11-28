@@ -51,4 +51,4 @@ add_dependencies(test_script_sync vespera_sample_plugin vespera_sample_plugin_v2
 
 # --- M4: runtime / frame hosts ------------------------------------------------
 vespera_add_test(test_runtime test_runtime.cpp)
-target_link_libraries(test_runtime PRIVATE vespera::net_enet vespera::hook_render vespera_test_targets d3d11 dxgi)
+target_link_libraries(test_runtime PRIVATE vespera::net_enet vespera::hook_render vespera_test_targets d3d11 dxgi opengl32 gdi32)

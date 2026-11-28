@@ -16,6 +16,7 @@
 #include "vespera/hook/dx11_frame_host.hpp"
 #include "vespera/hook/generic_tick_host.hpp"
 #include "vespera/hook/hook_manager.hpp"
+#include "vespera/hook/opengl_frame_host.hpp"
 #include "vespera/memory/accessor.hpp"
 #include "vespera/net/enet_transport.hpp"
 
@@ -323,6 +324,142 @@ TEST_CASE("Dx11FrameHost hooks IDXGISwapChain::Present on a WARP swap chain and 
     CHECK(calls2 == 1);
     second.detach();
     host.detach(); // idempotent
+}
+
+// ---------------------------------------------------------------------------
+// OpenGlFrameHost
+// ---------------------------------------------------------------------------
+namespace {
+
+// Hidden window with a double-buffered WGL context made current.
+struct WglWindow {
+    std::wstring cls;
+    HWND hwnd{nullptr};
+    HDC dc{nullptr};
+    HGLRC rc{nullptr};
+
+    WglWindow() {
+        cls = L"VesperaTestWgl_" + std::to_wstring(::GetCurrentProcessId());
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_OWNDC;
+        wc.lpfnWndProc = ::DefWindowProcW;
+        wc.hInstance = ::GetModuleHandleW(nullptr);
+        wc.lpszClassName = cls.c_str();
+        ::RegisterClassExW(&wc);
+        hwnd = ::CreateWindowExW(0, cls.c_str(), L"wgl", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr,
+                                 wc.hInstance, nullptr);
+        if (!hwnd) return;
+        dc = ::GetDC(hwnd);
+        PIXELFORMATDESCRIPTOR pfd{};
+        pfd.nSize = sizeof(pfd);
+        pfd.nVersion = 1;
+        pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+        pfd.iPixelType = PFD_TYPE_RGBA;
+        pfd.cColorBits = 32;
+        pfd.cDepthBits = 24;
+        const int format = ::ChoosePixelFormat(dc, &pfd);
+        if (format == 0 || !::SetPixelFormat(dc, format, &pfd)) return;
+        rc = ::wglCreateContext(dc);
+        if (rc) ::wglMakeCurrent(dc, rc);
+    }
+    ~WglWindow() {
+        if (rc) {
+            ::wglMakeCurrent(nullptr, nullptr);
+            ::wglDeleteContext(rc);
+        }
+        if (dc) ::ReleaseDC(hwnd, dc);
+        if (hwnd) ::DestroyWindow(hwnd);
+        ::UnregisterClassW(cls.c_str(), ::GetModuleHandleW(nullptr));
+    }
+    WglWindow(const WglWindow&) = delete;
+    WglWindow& operator=(const WglWindow&) = delete;
+    [[nodiscard]] bool ok() const { return rc != nullptr; }
+};
+
+} // namespace
+
+TEST_CASE("INI config accepts hook_mode=opengl and validates its swap symbol", "[runtime][config][opengl]") {
+    auto cfg = parse_runtime_config("[hook]\nhook_mode = OpenGL\n");
+    REQUIRE(cfg);
+    CHECK(cfg->hook_mode == HookMode::OpenGl);
+    CHECK(to_string(cfg->hook_mode) == "opengl");
+    auto gdi = parse_runtime_config("[hook]\nhook_mode = opengl\nhook_symbol = SwapBuffers\n");
+    REQUIRE(gdi);
+    CHECK(gdi->hook_symbol == "SwapBuffers");
+    CHECK(parse_runtime_config("[hook]\nhook_mode = opengl\nhook_symbol = wglSwapBuffers\n"));
+    auto bad = parse_runtime_config("[hook]\nhook_mode = opengl\nhook_symbol = glFinish\n");
+    REQUIRE_FALSE(bad);
+    CHECK(bad.code() == ErrorCode::InvalidArgument);
+    CHECK(contains(bad.error().message, "wglSwapBuffers or SwapBuffers"));
+}
+
+TEST_CASE("OpenGlFrameHost hooks wglSwapBuffers on a real WGL context and detaches", "[runtime][opengl]") {
+    WglWindow gl;
+    REQUIRE(gl.ok());
+    auto wgl_addr = hook::OpenGlFrameHost::locate(hook::OpenGlSwapTarget::WglSwapBuffers);
+    REQUIRE(wgl_addr);
+    CHECK(*wgl_addr == reinterpret_cast<memory::Address>(
+                           ::GetProcAddress(::GetModuleHandleW(L"opengl32.dll"), "wglSwapBuffers")));
+
+    // wingdi.h does not declare wglSwapBuffers; call the export directly.
+    const auto wgl_swap = reinterpret_cast<BOOL(WINAPI*)(HDC)>(*wgl_addr);
+
+    hook::HookManager hooks;
+    hook::OpenGlFrameHost host;
+    uint64_t calls = 0;
+    void* last_ctx = nullptr;
+    double max_delta = 0.0;
+    bool in_flight_seen = false;
+    REQUIRE(host.attach(hooks, [&](const hook::FrameContext& f) {
+        ++calls;
+        last_ctx = f.native_device;
+        if (f.delta_seconds > max_delta) max_delta = f.delta_seconds;
+        in_flight_seen = in_flight_seen || hooks.in_flight() == 1;
+    }));
+    CHECK(host.attached());
+    CHECK(host.swap_address() == *wgl_addr);
+    CHECK(hooks.active_hook_count() == 1);
+
+    hook::OpenGlFrameHost second;
+    CHECK(second.attach(hooks, [](const hook::FrameContext&) {}).code() == ErrorCode::HookAlreadyActive);
+
+    for (int i = 0; i < 8; ++i) {
+        CHECK(wgl_swap(gl.dc));
+        ::Sleep(2);
+    }
+    CHECK(calls == 8);
+    // gdi32!SwapBuffers on an OpenGL pixel format dispatches into wglSwapBuffers.
+    for (int i = 0; i < 4; ++i) CHECK(::SwapBuffers(gl.dc));
+    CHECK(calls == 12);
+    CHECK(host.frames() == 12);
+    CHECK(last_ctx == static_cast<void*>(gl.rc));
+    CHECK(max_delta > 0.0);
+    CHECK(in_flight_seen);
+    CHECK(hooks.in_flight() == 0);
+
+    host.detach();
+    CHECK_FALSE(host.attached());
+    CHECK(hooks.active_hook_count() == 0);
+    for (int i = 0; i < 3; ++i) CHECK(::SwapBuffers(gl.dc));
+    CHECK(calls == 12);
+    host.detach(); // idempotent
+}
+
+TEST_CASE("OpenGlFrameHost can hook gdi32!SwapBuffers instead", "[runtime][opengl]") {
+    WglWindow gl;
+    REQUIRE(gl.ok());
+    hook::HookManager hooks;
+    hook::OpenGlFrameHost host(hook::OpenGlFrameHostConfig{hook::OpenGlSwapTarget::Gdi32SwapBuffers});
+    uint64_t calls = 0;
+    REQUIRE(host.attach(hooks, [&](const hook::FrameContext&) { ++calls; }));
+    CHECK(host.target() == hook::OpenGlSwapTarget::Gdi32SwapBuffers);
+    for (int i = 0; i < 5; ++i) CHECK(::SwapBuffers(gl.dc));
+    CHECK(calls == 5);
+    host.detach();
+    CHECK(hooks.active_hook_count() == 0);
+    CHECK(::SwapBuffers(gl.dc));
+    CHECK(calls == 5);
 }
 
 // ---------------------------------------------------------------------------

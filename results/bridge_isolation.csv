@@ -1,0 +1,5 @@
+mode,frames,packets_per_frame,payload_bytes,p50_us,p95_us,p99_us,max_us,mean_us,rtt_p50_us,rtt_p95_us,rtt_p99_us,packets_sent,echoes_received,outbound_high_watermark,inbound_high_watermark
+direct_sync_enet,600,1,64,63.00,146.00,205.00,302.00,73.595,16654.00,17972.00,18251.00,600,563,0,0
+decoupled_netbridge,600,1,64,8.00,20.00,34.00,102.00,8.487,16470.00,17534.00,17650.00,600,600,1,1
+direct_sync_enet,600,8,64,67.00,136.00,177.00,314.00,73.122,16662.00,17731.00,18234.00,4800,4800,0,0
+decoupled_netbridge,600,8,64,16.00,34.00,70.00,232.00,16.493,16481.00,17548.00,17681.00,4800,4800,8,8

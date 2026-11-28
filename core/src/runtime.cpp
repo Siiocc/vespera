@@ -39,7 +39,12 @@ std::string_view to_string(NetRole v) noexcept {
     return v == NetRole::Client ? "client" : "host";
 }
 std::string_view to_string(HookMode v) noexcept {
-    return v == HookMode::Dx11 ? "dx11" : "generic_tick";
+    switch (v) {
+    case HookMode::Dx11: return "dx11";
+    case HookMode::OpenGl: return "opengl";
+    case HookMode::GenericTick: break;
+    }
+    return "generic_tick";
 }
 
 // ===========================================================================
@@ -192,7 +197,8 @@ Result<void> apply_key(RuntimeConfig& c, const std::string& key, const std::stri
         const std::string v = lower(value);
         if (v == "generic_tick") c.hook_mode = HookMode::GenericTick;
         else if (v == "dx11") c.hook_mode = HookMode::Dx11;
-        else return line_error(line, "hook_mode: expected generic_tick|dx11, got '" + value + "'");
+        else if (v == "opengl") c.hook_mode = HookMode::OpenGl;
+        else return line_error(line, "hook_mode: expected generic_tick|dx11|opengl, got '" + value + "'");
     } else if (key == "hook_module") {
         c.hook_module = value;
     } else if (key == "hook_symbol") {
@@ -228,6 +234,12 @@ Result<void> validate_runtime_config(const RuntimeConfig& c) {
     }
     if (c.hook_mode == HookMode::GenericTick && c.hook_symbol.empty() && c.hook_pattern.empty()) {
         return make_error(ErrorCode::InvalidArgument, "hook_mode=generic_tick requires hook_symbol or hook_pattern");
+    }
+    if (c.hook_mode == HookMode::OpenGl && !c.hook_symbol.empty() && c.hook_symbol != "wglSwapBuffers" &&
+        c.hook_symbol != "SwapBuffers") {
+        return make_error(ErrorCode::InvalidArgument,
+                          "hook_mode=opengl: hook_symbol must be wglSwapBuffers or SwapBuffers, got '" +
+                              c.hook_symbol + "'");
     }
     return ok();
 }
@@ -406,6 +418,7 @@ Result<void> RuntimeContext::Impl::build() {
     }
     if (!config.lua_script.empty()) {
         lua = std::make_unique<script::LuaScriptHost>(*adapter_ctx);
+        lua->define_constant("VESPERA_IS_HOST", config.role == NetRole::Host ? 1 : 0);
         if (auto r = lua->load_file(config.lua_script); !r) {
             return make_error(r.code(), "lua script load failed: " + r.error().message);
         }

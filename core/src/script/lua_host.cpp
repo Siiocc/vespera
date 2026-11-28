@@ -9,6 +9,7 @@
 #include <sol/sol.hpp>
 
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -288,6 +289,15 @@ void LuaScriptHost::Impl::bind_api(sol::state& L) {
         if (logger) logger->error("lua: {}", msg);
     });
     v["log"] = lg;
+
+    // ---- vespera.time_us ---------------------------------------------------------
+    // Monotonic microseconds (steady_clock = QueryPerformanceCounter on
+    // Windows, so values are comparable across processes on one machine).
+    v.set_function("time_us", []() {
+        return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now().time_since_epoch())
+                                        .count());
+    });
 
     // ---- lifecycle -----------------------------------------------------------------
     v.set_function("on_tick", [this](sol::protected_function fn) { tick_fn = std::move(fn); });
