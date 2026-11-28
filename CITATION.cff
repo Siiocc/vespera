@@ -52,3 +52,15 @@ references:
     month: 11
     doi: "10.5281/zenodo.24586921"
     url: "https://github.com/Siiocc/mem-pointer-lab"
+preferred-citation:
+  type: article
+  authors:
+    - family-names: "Li"
+      given-names: "Siyuan"
+      affiliation: "China University of Mining and Technology"
+      email: "sii@cumt.edu.cn"
+  title: "Vespera: A Non-Invasive Runtime Memory Probe and Multiplayer Retrofitting Architecture for Closed-Source 3D Games"
+  year: 2026
+  month: 11
+  doi: "10.5281/zenodo.24630412"
+  url: "https://doi.org/10.5281/zenodo.24630412"

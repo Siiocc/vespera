@@ -1,6 +1,7 @@
 # Vespera
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24630217.svg)](https://doi.org/10.5281/zenodo.24630217)
+[![Software DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24630217.svg)](https://doi.org/10.5281/zenodo.24630217)
+[![Paper DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24630412.svg)](https://doi.org/10.5281/zenodo.24630412)
 
 **Vespera** is an open-source, Windows x64 C++20 runtime engine for **non-invasive memory probing and cooperative multiplayer retrofitting** in closed-source 3D games and legacy software.
 
