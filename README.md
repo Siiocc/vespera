@@ -55,6 +55,13 @@ Notes, stated plainly:
 - `native_device` is `nullptr` on D3D12 (a D3D12 swap chain has no `ID3D11Device`), which is expected.
 - The C++ adapter's first frame arrives 280–620 ms after injection because it enumerates ~20k VAD regions before the hook is attached; the render thread is never blocked. Lua adapters reach the first frame in 120–290 ms and cost ~2–3× the C++ callback (one cross-language call per read).
 
+### Architectural Transferability: Unity 6 IL2CPP (`Silver Pines Coop` v1.0.0)
+
+Beyond native C++ injection, Vespera's layer boundaries were validated on a commercial **Unity 6000.3.15f1 IL2CPP** title (*Silver Pines*, Steam AppID 2333000) by refactoring the monolithic v0.7.0 co-op mod (5,603 LoC, of which 2,296 LoC / 41.0% was non-game networking, hooking, and test plumbing) into **v1.0.0**:
+
+- **Layer decomposition**: Replaced the 1,137-LoC monolithic `SteamNetManager` and 100-LoC `LocalLink` with a **793-LoC pure .NET, Unity-free `Net/Core`** (`ITransport`, lock-free `SpscQueue`, dual-mode `NetBridge`, `CoopSession`), three pluggable transports (`SteamLobbyTransport`, `LocalUdpTransport`, `LoopbackTransport`), and a **63-LoC** `CoopHost` MonoBehaviour.
+- **Verification**: Preserved **100% byte-identical Protocol 6 wire compatibility** with v0.7.0, unlocked **48 / 48 offline .NET unit tests** (previously 0 without launching Unity), passed **131 / 131** IL2CPP metadata compatibility checks against `GameAssembly.dll`, and passed **live dual-instance verification** (Steam build `26489514`) with zero errors (UDP bridging, room sync, bidirectional teleportation, 81,573-character full save transfer with level reload, and clean disconnect).
+
 ## Architecture
 
 | Module | Contents |

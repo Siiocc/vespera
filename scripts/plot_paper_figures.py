@@ -503,19 +503,97 @@ def fig8(root: Path, out: Path):
     return save(fig, out, "fig8_ue5_dx12")
 
 
+# --------------------------------------------------------------------------
+# Fig. 9 - Commercial RE Engine DX12 (Devil May Cry 5, 10.4 GiB, REFramework)
+# --------------------------------------------------------------------------
+def fig9(root: Path, out: Path):
+    ev1 = read(root, "results/reengine_dmc5_eval.csv")
+    ev_on = read(root, "results/reengine_dmc5_scene60_eval.csv")
+    ev_off = read(root, "results/reengine_dmc5_scene60_off_eval.csv")
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(COL2, 2.55), gridspec_kw={"width_ratios": [1.02, 1.12, 1.06]})
+
+    # (a) Live RE Engine 69.3 MiB .text SIMD scan (run 1: 13.6x SSE2; 60s combat: 10.1x AVX2 8.81 GiB/s)
+    sc = ev1[ev1.record == "scan"].set_index("backend")
+    bes = ["scalar", "sse2", "avx2"]
+    vals = [float(sc.loc[b, "throughput_gib_s"]) for b in bes]
+    spds = [float(sc.loc[b, "speedup_vs_scalar"]) for b in bes]
+    x1 = np.arange(len(bes))
+    bars1 = ax1.bar(x1, vals, 0.56, color=[BACKEND_COLORS[b] for b in bes], edgecolor="black", linewidth=0.4)
+    for b, v, s in zip(bars1, vals, spds):
+        lbl = f"{v:.2f}" if s == 1.0 else f"{v:.2f}\n({s:.1f}x)"
+        ax1.annotate(lbl, (b.get_x() + b.get_width() / 2, v), xytext=(0, 2), textcoords="offset points",
+                     ha="center", va="bottom", fontsize=5.7, fontweight="bold" if s > 1.0 else "normal")
+    ax1.set_xticks(x1, ["Scalar", "SSE2", "AVX2"])
+    ax1.set_ylabel("Throughput (GiB/s)")
+    ax1.set_title("(a) RE Engine 69.3 MiB .text scan")
+    ax1.set_ylim(0, max(vals) * 1.40)
+    ax1.text(0.03, 0.96, "23,571 hits (100% agree)\nCombat peak: 8.81 GiB/s", transform=ax1.transAxes, va="top",
+             fontsize=5.3, bbox={"facecolor": "white", "edgecolor": "#BBBBBB", "linewidth": 0.4, "pad": 2})
+
+    # (b) 10.4 GiB / 17.4k-VAD read-cache ablation (log scale, us)
+    rc = ev1[ev1.record == "read_cache"].set_index("case")
+    qs = [("p50", "p50_ns"), ("p95", "p95_ns"), ("p99", "p99_ns"), ("mean", "mean_ns")]
+    u_us = [float(rc.loc["uncached_virtualquery", c]) / 1000.0 for _, c in qs]
+    c_us = [float(rc.loc["cached_16slot", c]) / 1000.0 for _, c in qs]
+    x2 = np.arange(len(qs))
+    w = 0.36
+    ax2.bar(x2 - w / 2, u_us, w, color=C["red"], alpha=0.85, edgecolor="black", linewidth=0.4, label="Per-read VQ")
+    ax2.bar(x2 + w / 2, c_us, w, color=C["blue"], alpha=0.90, edgecolor="black", linewidth=0.4, label="VAD cache")
+    for xi, uv, cv in zip(x2, u_us, c_us):
+        spd = uv / cv
+        txt = f"{spd:,.0f}x" if spd >= 100 else f"{spd:.1f}x"
+        ax2.annotate(txt, (xi + w / 2, cv), xytext=(1.5, 2), textcoords="offset points",
+                     ha="center", va="bottom", fontsize=5.1, color=C["blue"], fontweight="bold")
+    ax2.set_yscale("log")
+    ax2.set_xticks(x2, [q for q, _ in qs])
+    ax2.set_ylabel(r"Read latency ($\mu$s, log)")
+    ax2.set_title("(b) 10.4 GiB / 17.4k-VAD read cache")
+    ax2.set_ylim(min(c_us) * 0.4, max(u_us) * 4.5)
+    ax2.legend(loc="upper left", fontsize=5.4)
+
+    # (c) Frame-probe 16-read cost: penetration (1,662 fails) vs 60s combat steady-state (mitigations on vs off)
+    p_pen = ev1[(ev1.record == "frame") & (ev1.case == "probe_16_reads")].iloc[0]
+    p_off = ev_off[(ev_off.record == "frame") & (ev_off.case == "probe_16_reads")].iloc[0]
+    p_on = ev_on[(ev_on.record == "frame") & (ev_on.case == "probe_16_reads")].iloc[0]
+    labels = ["Run 1\n(1,662 fails)", "60s Combat\n(Off, 0 fails)", "60s Combat\n(On, 0 fails)"]
+    p50s = [float(p_pen["p50_ns"]) / 1000.0, float(p_off["p50_ns"]) / 1000.0, float(p_on["p50_ns"]) / 1000.0]
+    p99s = [float(p_pen["p99_ns"]) / 1000.0, float(p_off["p99_ns"]) / 1000.0, float(p_on["p99_ns"]) / 1000.0]
+    x3 = np.arange(len(labels))
+    w3 = 0.34
+    ax3.bar(x3 - w3 / 2, p50s, w3, color=C["blue"], alpha=0.90, edgecolor="black", linewidth=0.4, label="p50")
+    ax3.bar(x3 + w3 / 2, p99s, w3, color=C["sky"], alpha=0.85, edgecolor="black", linewidth=0.4, label="p99")
+    for xi, v50, v99 in zip(x3, p50s, p99s):
+        ax3.annotate(f"{v50:.1f}", (xi - w3 / 2, v50), xytext=(0, 2), textcoords="offset points",
+                     ha="center", va="bottom", fontsize=5.4, fontweight="bold")
+        ax3.annotate(f"{v99:.1f}", (xi + w3 / 2, v99), xytext=(0, 2), textcoords="offset points",
+                     ha="center", va="bottom", fontsize=5.2, color="#444444")
+    ax3.set_xticks(x3, labels, fontsize=6.0)
+    ax3.set_ylabel(r"16-read probe cost ($\mu$s)")
+    ax3.set_title("(c) Cache penetration & 60s steady-state")
+    ax3.set_ylim(0, max(p99s) * 1.42)
+    ax3.legend(loc="upper right", ncol=2, fontsize=5.4)
+    ax3.text(0.98, 0.80, "53/53 unloads (0 crashes)\nNeg-cache FI: 799->1 VQ", transform=ax3.transAxes,
+             ha="right", va="top", fontsize=5.2,
+             bbox={"facecolor": "white", "edgecolor": "#BBBBBB", "linewidth": 0.4, "pad": 2})
+    return save(fig, out, "fig9_reengine_dmc5")
+
+
 def main() -> int:
     here = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--root", type=Path, default=here, help="repository root (contains out/bench_m*)")
+    ap.add_argument("--root", type=Path, default=here, help="repository root (contains out/bench_m* and results/)")
     ap.add_argument("--out", type=Path, default=None, help="output directory (default <root>/paper/figures)")
+    ap.add_argument("--only", type=str, default=None, help="generate only one figure, e.g. fig9")
     args = ap.parse_args()
     out = args.out or (args.root / "paper" / "figures")
     out.mkdir(parents=True, exist_ok=True)
     setup_style()
-    print(f"plot_paper_figures: reading {args.root / 'out'} -> {out}")
+    print(f"plot_paper_figures: reading {args.root} -> {out}")
+    figs = {"fig2": fig2, "fig3": fig3, "fig4": fig4, "fig5": fig5, "fig6": fig6, "fig7": fig7, "fig8": fig8, "fig9": fig9}
+    targets = [figs[args.only]] if args.only else list(figs.values())
     written = []
     try:
-        for f in (fig2, fig3, fig4, fig5, fig6, fig7, fig8):
+        for f in targets:
             written += f(args.root, out)
     except (FileNotFoundError, KeyError, IndexError) as e:
         print(f"error: {e}", file=sys.stderr)

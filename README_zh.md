@@ -55,6 +55,13 @@
 - D3D12 下 `native_device` 为 `nullptr`（D3D12 交换链没有 `ID3D11Device`），属于预期行为。
 - C++ 适配器的首帧在注入后 280–620 ms 才到达，因为它在挂钩之前要枚举约 2 万个 VAD 区域；渲染线程从不被阻塞。Lua 适配器首帧为 120–290 ms，每帧回调约为 C++ 的 2–3 倍（每次读都要跨一次语言边界）。
 
+### 架构迁移验证：Unity 6 IL2CPP（`Silver Pines Coop` v1.0.0）
+
+除原生 C++ 引擎注入外，我们还将 Vespera 的分层架构直接迁移到了商业 **Unity 6000.3.15f1 IL2CPP** 游戏（*Silver Pines*，Steam AppID 2333000），将原本单体的 v0.7.0 联机 Mod（共 5,603 LoC，其中 2,296 LoC / 41.0% 为与游戏无关的网络、挂钩与测试管道代码）重构为 **v1.0.0**：
+
+- **分层解耦**：消除了 1,137 LoC 的单体 `SteamNetManager` 和 100 LoC 的 `LocalLink`，拆分为 **793 LoC 纯 .NET、零 Unity 依赖的 `Net/Core`**（`ITransport`、无锁 `SpscQueue`、双模式 `NetBridge`、`CoopSession`）、三种可插拔传输层（`SteamLobbyTransport`、`LocalUdpTransport`、`LoopbackTransport`）以及仅 **63 LoC** 的薄层 `CoopHost` MonoBehaviour。
+- **实测与兼容性验证**：与 v0.7.0 保持 **100% 字节级 Protocol 6 协议兼容**，解锁 **48 / 48 项离线 .NET 单元测试**（此前必须启动 Unity 才能测），通过 **131 / 131** 项 `GameAssembly.dll` IL2CPP 元数据兼容性检查，并在 Steam 版本 `26489514` 上通过**实机双开联机验证**（后台线程 UDP 桥接、房间同步、双向传送、81,573 字符完整存档跨场景重载与干净断开，零错误）。
+
 ## 架构
 
 | 模块 | 内容 |
