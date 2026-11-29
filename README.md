@@ -1,48 +1,143 @@
 # Vespera
 
+**English** | [简体中文](README_zh.md)
+
+[![Windows CI](https://github.com/Siiocc/vespera/actions/workflows/ci.yml/badge.svg)](https://github.com/Siiocc/vespera/actions/workflows/ci.yml)
 [![Software DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24630217.svg)](https://doi.org/10.5281/zenodo.24630217)
 [![Paper DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24630412.svg)](https://doi.org/10.5281/zenodo.24630412)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus)
+![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?logo=windows)
+![Graphics](https://img.shields.io/badge/hooks-DXGI%20(D3D11%2FD3D12)%20%7C%20OpenGL-5C2D91)
+![SIMD](https://img.shields.io/badge/SIMD-SSE2%20%7C%20AVX2-orange)
+![Lua](https://img.shields.io/badge/scripting-Lua%205.4%20(sol2)-2C2D72?logo=lua)
+![Tests](https://img.shields.io/badge/tests-90%20passing-brightgreen)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-**Vespera** is an open-source, Windows x64 C++20 runtime engine for **non-invasive memory probing and cooperative multiplayer retrofitting** in closed-source 3D games and legacy software.
+**Vespera** is a Windows x64 C++20 framework for **non-destructive, read-only runtime observation and diagnostics** of modern 3D game engines (D3D11 / D3D12 / OpenGL). It loads into an already running, unmodified game, observes its memory and frame loop without writing to game memory or game files, and unloads again cleanly, leaving the process running.
 
-It serves as the runtime systems companion to [**mem-pointer-lab**](https://github.com/Siiocc/mem-pointer-lab) ([Paper DOI: 10.5281/zenodo.24587442](https://doi.org/10.5281/zenodo.24587442)), turning ASLR-invariant multi-level pointer chains into a live, frame-synchronized, networked runtime without engine source code or PDB symbols.
+The same runtime also carries the cooperative-multiplayer retrofitting layer (lock-free network bridge, state sync, scene barrier) described in the paper. Vespera is the runtime companion of [**mem-pointer-lab**](https://github.com/Siiocc/mem-pointer-lab) ([paper DOI 10.5281/zenodo.24587442](https://doi.org/10.5281/zenodo.24587442)), which finds ASLR-invariant multi-level pointer chains offline.
 
-## Key Capabilities
+> Every number in this README comes from a CSV in [`results/`](results/). Real-game numbers were measured on one desktop machine (Windows 11, MSVC 2022 Release) and vary between runs; ranges are given where runs differ.
 
-- **`vespera::memory`**: In-process (`LocalMemoryAccessor`) and cross-process (`ExternalMemoryAccessor`) memory access, AVX2/SSE2 wildcard `PatternScanner` (up to **9.14 GiB/s**), `PointerChain`, and `MemoryWatcher`. Includes a **16-slot VAD-region read cache with SEH `PAGE_GUARD` re-arming** (10.1×–14.8× microbenchmark speedup; **8.3×** host callback speedup on live Godot 4.3).
-- **`vespera::hook`**: SafetyHook inline detours & VTable patching with per-hook `InFlightGuard` quiescence, plus `Dx11FrameHost` (`Present`), `OpenGlFrameHost` (`wglSwapBuffers`), and `GenericTickHost`.
-- **`vespera::net`**: Lock-free 64B-aligned SPSC `NetBridge` isolating the game thread (**8.0 µs** p50 vs. 63.0 µs direct I/O) from async `ITransport` polling (`ENetTransport` UDP, `SteamP2PTransport` AppID 480, `LoopbackTransport` with impairment injection), paired with `StateSyncBus` and an epoch-fenced `SceneTransitionBarrier` (**0 deadlocks** across 300 fault-injected trials).
-- **`vespera::script`**: Hot-reloadable `IGameAdapter` via **shadow-copied C++ plugin DLLs** and **sandboxed Lua/Sol2 scripts** (e.g., 68-LoC `godot4_coop.lua`).
-- **7-Step Quiescent Clean Unload**: Deterministic teardown (`END` hotkey or programmatic trigger) with **100% target survival** across 50 dummy-target + 20 live Godot 4.3 inject/unload cycles.
+## Key features
 
-## Quick Start (Windows x64, MSVC 2022)
+- **DXGI `Present` hook with Clean Unload, D3D12 included.** `Dx11FrameHost` inline-hooks `IDXGISwapChain::Present` in `dxgi.dll`. That code is shared by D3D11 and D3D12 swap chains, so it also delivers frames from D3D12 games (a unit test covers a D3D12 flip-model swap chain). A **7-step quiescent Clean Unload** drains in-flight callbacks, unloads adapters, removes the hooks and frees the runtime.
+  - **68 / 68** inject → run → unload cycles on two commercial D3D12 games (Unreal Engine 5 and Capcom RE Engine), alternating C++ DLL and Lua adapters. Every target stayed alive, every module was gone afterwards, and the runtime logs contain **zero** warn / error lines.
+  - On Devil May Cry 5 this held with a third-party **REFramework** (`dinput8.dll`) loaded in the same process and hooking the same `Present` (53 / 53 cycles).
+- **Hot-reloadable C++ DLL and Lua adapters.** `IGameAdapter` plugins are shadow-copied before loading (the original DLL stays rebuildable); Lua scripts run in sol2 with a curated API.
+- **16-slot VAD-region safe-read cache, short-TTL negative cache, circuit breaker.**
+  - `LocalMemoryAccessor` validates reads with `VirtualQuery` and copies inside an SEH guard (freed / guard / no-access pages return `AccessDenied`, never crash; a consumed `PAGE_GUARD` is re-armed).
+  - Validated regions are cached in 16 slots. On the two commercial games, the cached read p50 was **32.1–53.0 ns** vs **549–997 ns** per uncached `VirtualQuery` read: **13.7×–21.4×** at p50 (17.1× on Jusant and 17.4× on the first Devil May Cry 5 run) and **64×–427×** in the mean, because `VirtualQuery` has a heavy tail in 17k–22k-region, 8–10 GiB processes (p99 up to 205 µs).
+  - **Negative cache** (TTL 100 ms, `negative_cache_ttl_ms = 0` to disable): an unreadable region (`MEM_FREE`, `MEM_RESERVE`, `PAGE_NOACCESS`, `PAGE_GUARD`) is remembered as an Invalid slot, and reads into it fail without a syscall or a dereference. In a controlled `VirtualFree` fault-injection test (300 good reads, free, 800 reads) it cut `VirtualQuery` calls after the free from **799 to 1** (~800×) and the failed-read p50 from ~350–490 ns to ~85–107 ns.
+  - **Circuit breaker** (`max_consecutive_failures = 3`, 0 to disable): a probe address that fails N times in a row is retired, bounding a dead address to N failed reads (3 instead of 1,600 in the same test).
+- **SIMD signature scanning.** IDA-style wildcard patterns with scalar / SSE2 / AVX2 kernels that always return identical hits: up to 9.14 GiB/s on synthetic buffers, and 6.1–8.8 GiB/s (7.5–13.6× over scalar) on Devil May Cry 5's 69.3 MiB of code.
+- **Cooperative-multiplayer layer.** Lock-free 64-byte-aligned SPSC `NetBridge` (game-thread cost 8.0 µs p50 vs 63.0 µs direct I/O), ENet / Steamworks P2P / loopback-with-impairment transports, `StateSyncBus`, and an epoch-fenced `SceneTransitionBarrier` (0 deadlocks in 300 fault-injected trials).
+
+## Real-engine results
+
+All targets are unmodified retail builds started normally by a person; the bench scripts only attach to the running process. "Callback" is the full Vespera pipeline per `Present` (or `wglSwapBuffers`).
+
+| | Godot 4.3 (OpenGL) | Jusant — Unreal Engine 5 (D3D12) | Devil May Cry 5 — RE Engine (D3D12, REFramework loaded) |
+|---|---|---|---|
+| Process | — | 22,298 VAD regions, 8,120 MiB committed | 17,405–18,728 regions, 9,164–10,658 MiB |
+| Signature scan (code size, hits) | — | 104.1 MiB, 35,620 hits | 69.3 MiB, 23,571 hits |
+| Scan scalar → SSE2 / AVX2 | — | 0.73 → 3.78 / 4.33 GiB/s | 0.49–0.94 → 6.1–7.6 / 6.1–8.8 GiB/s |
+| Cached / uncached read p50 | — | 32.1 / 548.6 ns | 34.7–53.0 / 592.9–996.5 ns |
+| Frame rate during probe | 290–296 FPS | 105.6 FPS | 139.9–264.5 FPS |
+| Callback p50 / p95 / mean | 5.9–7.1 / 16.6–17.5 / 9.1–9.3 µs | 7.6 / 12.9 / 8.55 µs | 8.1–15.8 / 13.2–27.0 / 8.9–17.6 µs |
+| Callback share of frame time | ≈ 0.26–0.27 % | ≈ 0.09 % | ≈ 0.2–0.3 % |
+| Clean Unload cycles | 20 / 20 | 15 / 15 | 53 / 53 (15 + 15 + 15 + 4 + 4) |
+| Per-cycle unload time | 97–147 ms | 125–178 ms | 111–176 ms |
+
+Notes, stated plainly:
+
+- **Read failures on Devil May Cry 5.** The first run (before the negative cache and circuit breaker existed) hit 1,662 failed frame-probe reads: the game freed one of the six sampled heap blocks during the 8 s window. Every read failed safely (no crash, no write), but each one paid a `VirtualQuery`, doubling the probe cost (p50 10.6 µs vs 4.8 µs without failures). The four later runs (2 × 8 s, 2 × 60 s in combat, ~30.6k frames) never saw a probe address freed, so the mitigations were **not** exercised in the live game; their effect is measured by the controlled tests above and by a D3D12 stand-in process that freed a block on its own. With no failures, enabling them showed no measurable overhead.
+- `native_device` is `nullptr` on D3D12 (a D3D12 swap chain has no `ID3D11Device`), which is expected.
+- The C++ adapter's first frame arrives 280–620 ms after injection because it enumerates ~20k VAD regions before the hook is attached; the render thread is never blocked. Lua adapters reach the first frame in 120–290 ms and cost ~2–3× the C++ callback (one cross-language call per read).
+
+## Architecture
+
+| Module | Contents |
+|---|---|
+| `vespera::memory` | `LocalMemoryAccessor` (cached, SEH-guarded), `ExternalMemoryAccessor`, `PatternScanner` (scalar/SSE2/AVX2), `PointerChain`, `MemoryWatcher`, `AddressProbeSet` (circuit breaker) |
+| `vespera::hook` | SafetyHook inline / VTable hooks with per-hook `InFlightGuard`; `Dx11FrameHost` (DXGI `Present`), `OpenGlFrameHost` (`wglSwapBuffers`), `GenericTickHost` |
+| `vespera::net` | SPSC `NetBridge`, `ITransport` (ENet, Steamworks P2P, loopback + impairment), `StateSyncBus`, `SceneTransitionBarrier` |
+| `vespera::script` | `IGameAdapter` C++ plugin ABI with shadow-copy hot reload, sandboxed Lua 5.4 / sol2 host |
+| `RuntimeContext` | Owns every subsystem (no global singletons), reads `vespera.ini`, runs the 7-step Clean Unload |
+| `vespera_runtime.dll` / `vespera_injector.exe` | Injectable runtime and a `CreateRemoteThread`/`LoadLibraryW` injector with `--unload` and `--check-loaded` |
+
+Engineering rules: `/std:c++20 /W4 /WX` with zero warnings, `Result<T>` errors (no exceptions across the host boundary), SEH only in plain-C helpers, no global mutable business state.
+
+## Build and test (Windows x64, Visual Studio 2022)
 
 ```powershell
-# Configure & build Release (C++20, /W4 /WX)
 cmake --preset msvc-x64-release
 cmake --build --preset msvc-x64-release
-
-# Run all 84 Catch2 unit & integration tests
-ctest --preset msvc-x64-release --output-on-failure
+ctest --preset msvc-x64-release --output-on-failure   # 90 Catch2 tests
 ```
 
-Optional Steamworks P2P backend: set `$env:STEAMWORKS_SDK_DIR` before configuring to enable `vespera_net_steam`.
+Dependencies (SafetyHook, Zydis, ENet, Lua, sol2, spdlog, Catch2) are fetched by CMake. The optional Steamworks P2P backend needs `$env:STEAMWORKS_SDK_DIR` set before configuring.
 
-## Reproducing Paper Benchmarks & Figures
+### Runtime configuration (`vespera.ini`)
 
-All archived benchmark CSVs are stored in [`results/`](results/). To regenerate all IEEE two-column figures (`paper/figures/fig1`–`fig7`):
+The runtime reads `%VESPERA_CONFIG%`, or `vespera.ini` next to `vespera_runtime.dll`:
+
+```ini
+[hook]
+hook_mode = dx11              ; dx11 (DXGI Present, also D3D12) | opengl | generic_tick
+[script]
+plugin_dll = ue5_probe.dll    ; or: lua_script = ue5_dx11_probe.lua
+[runtime]
+log_file = vespera_{pid}.log
+enable_hotkey = true          ; END key triggers Clean Unload
+[memory]
+negative_cache_ttl_ms = 100   ; 0 disables the negative cache
+max_consecutive_failures = 3  ; 0 disables the probe circuit breaker
+```
+
+## Reproducing the results
+
+Synthetic and in-repo benchmarks:
 
 ```powershell
+powershell -ExecutionPolicy Bypass -File tests/e2e_smoke.ps1      # dummy game, 50 Clean Unload cycles
 python scripts/plot_architecture.py
-python scripts/plot_paper_figures.py
+python scripts/plot_paper_figures.py                             # paper/figures from results/*.csv
 ```
 
-The IEEEtran paper sources are in [`paper/main.tex`](paper/main.tex) (preprint) and [`paper/main_anonymous.tex`](paper/main_anonymous.tex) (double-blind).
+Real-game benchmarks need a game you own, **started by you** (the scripts never launch, kill or modify a game; they attach to the running process, read only, and remove their temporary files afterwards):
 
-## Ethical Scope
+```powershell
+# Jusant (UE5, D3D12): start it from Steam, reach the main menu, then
+powershell -ExecutionPolicy Bypass -File tests/ue5_jusant_bench.ps1
+# Devil May Cry 5 (RE Engine): start it, reach a menu or 3D scene, then
+powershell -ExecutionPolicy Bypass -File tests/reengine_dmc5_bench.ps1
+# ablation: both mitigations off
+powershell -ExecutionPolicy Bypass -File tests/reengine_dmc5_bench.ps1 -NegativeCacheTtlMs 0 -MaxConsecutiveFailures 0 -OutDir out\bench_m7_off
+```
 
-Vespera is intended strictly for cooperative retrofitting of single-player games, legacy software instrumentation, and automated QA diagnostics. It includes no anti-cheat bypass, kernel driver, or obfuscation-evasion mechanisms and must not be used to tamper with competitive online titles.
+Exit codes: 0 all checks passed, 1 a check failed, 2 game not running or not rendering yet, 3 missing build outputs, 4 (DMC5 script) Phase 1 injection or hook refused; the script then unloads, prints the raw error and stops without retrying.
+
+## Repository layout
+
+```
+include/vespera/   public headers          core/        core library sources
+backends/          ENet / Steam / hooks     runtime_dll/ vespera_runtime.dll
+plugins/           dummy_coop, godot4_coop, ue5_probe (engine-agnostic read-only probe)
+tools/injector/    vespera_injector         examples/    dummy game and benchmarks
+tests/             Catch2 tests + bench scripts
+results/           archived benchmark CSVs (see results/README.md)
+paper/             IEEE manuscripts and figures   scripts/  plotting scripts
+```
+
+## Scope and ethics
+
+Vespera is meant for observing and diagnosing software you own: single-player games, legacy software instrumentation, automated QA, and cooperative-multiplayer retrofitting of single-player titles. It contains no anti-cheat bypass, kernel driver, code-integrity evasion or obfuscation. If injection or hooking is refused, it stops and reports the error instead of working around it. Do not use it against online or competitive games, or in violation of a game's terms of service.
+
+## Citation
+
+See [`CITATION.cff`](CITATION.cff) (software DOI [10.5281/zenodo.24630217](https://doi.org/10.5281/zenodo.24630217), paper DOI [10.5281/zenodo.24630412](https://doi.org/10.5281/zenodo.24630412)).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) © 2026 Siyuan Li
