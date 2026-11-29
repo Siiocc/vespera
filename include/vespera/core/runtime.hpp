@@ -16,6 +16,7 @@
 //             (opengl: hook_symbol = wglSwapBuffers (default) | SwapBuffers)
 //   [script]  plugin_dll  lua_script
 //   [runtime] log_file  enable_hotkey=true
+//   [memory]  negative_cache_ttl_ms=100 (0 = off)  max_consecutive_failures=3 (0 = off)
 //
 // Relative paths (plugin_dll, lua_script, log_file) are resolved against the
 // directory of the INI file; "{pid}" in log_file expands to the process id.
@@ -91,6 +92,9 @@ struct RuntimeConfig {
     // [runtime]
     std::filesystem::path log_file; // empty -> no file log
     bool enable_hotkey{true};       // VK_END triggers Clean Unload
+    // [memory]
+    uint32_t negative_cache_ttl_ms{100};    // LocalMemoryAccessor negative cache; 0 = off
+    uint32_t max_consecutive_failures{3};   // adapter probe circuit breaker; 0 = off
 
     std::filesystem::path source_path;  // INI file it was read from (may be empty)
     std::vector<std::string> warnings;  // unknown keys / sections

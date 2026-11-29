@@ -1,0 +1,31 @@
+record,case,backend,iterations,median_ms,throughput_gib_s,speedup_vs_scalar,hits,p50_ns,p95_ns,p99_ns,mean_ns,value,unit,note
+process,vad_region_count,,,,,,,,,,,17405,regions,pid=30780 module=DevilMayCry5.exe
+process,committed_mib,,,,,,,,,,,10658.160,MiB,committed readable image+private+mapped
+process,image_mib,,,,,,,,,,,132.684,MiB,base=0x7ff7030f0000
+process,graphics_api,,,,,,,,,,,12,d3d_version,d3d12_loaded=1 d3d11_loaded=1 (12 when d3d12.dll is mapped)
+process,module_dinput8,,,,,,,,,,,1,loaded,system=0 third_party=1 path=<game_dir>\DINPUT8.dll
+process,module_dxgi,,,,,,,,,,,1,loaded,system=1 third_party=0 path=%SystemRoot%\System32\dxgi.dll
+process,module_d3d12,,,,,,,,,,,1,loaded,system=1 third_party=0 path=%SystemRoot%\System32\d3d12.dll
+process,module_d3d11,,,,,,,,,,,1,loaded,system=1 third_party=0 path=%SystemRoot%\System32\d3d11.dll (after injection; vespera_runtime.dll imports d3d11.dll)
+process,exec_mib,,,,,,,,,,,69.305,MiB,executable image sections scanned unreadable_chunks=0
+scan,x64_prologue,scalar,5,139.0616,0.4867,1.000,23571,,,,,,,pattern="48 89 5C 24 ? 57 48 83 EC ?" actual=scalar consistent=1
+scan,x64_prologue,sse2,5,10.2615,6.5956,13.552,23571,,,,,,,pattern="48 89 5C 24 ? 57 48 83 EC ?" actual=sse2 consistent=1
+scan,x64_prologue,avx2,5,10.4879,6.4532,13.259,23571,,,,,,,pattern="48 89 5C 24 ? 57 48 83 EC ?" actual=avx2 consistent=1
+read_cache,uncached_virtualquery,,2000,,,,,725.3,17174.3,49310.1,5231.2,2000,reads_ok,failed=0 probes=8 (image=2 heap=6)
+read_cache,cached_16slot,,2000,,,,,41.7,47.8,56.4,41.6,2000,reads_ok,failed=0 cache_hits=2000
+read_cache,speedup_p50,,,,,,,,,,,17.406,x,uncached_p50/cached_p50 (mean ratio 125.619)
+frame,frames,,,,,,,,,,,1134,frames,
+frame,native_device_pct,,,,,,,,,,,0.000,%,device_frames=0 (ID3D11Device per Present; 0 is expected on DX12)
+frame,fps,,,,,,,,,,,139.901,fps,from Present delta_seconds
+frame,mspf,,1133,,,,,7147600.0,9867280.0,12988892.0,7147886.6,7.1476,ms,frame interval quantiles in ns; value = p50 ms
+frame,probe_16_reads,,1134,,,,,10625.4,19212.3,23973.9,11951.1,1662,read_failures,16 reads per frame cache_hits=16491 cache_misses=1669
+frame,adapter_callback,,1134,,,,,10937.5,19842.4,24729.5,12311.2,,ns,ue5_probe on_game_tick cost
+frame,measurements,,,,,,,,,,,1,complete,
+runtime,inject_ms,,,,,,,,,,,33.808,ms,pid=30780
+runtime,unload_ms,,,,,,,,,,,145.178,ms,module_unloaded=1 target_alive=1
+runtime,present_hook,,,,,,,,,,,1,ok,graphics_api=D3D12 probe_driver=hardware first_frame=1
+precheck,module_dinput8,,,,,,,,,,,1,loaded,system=0 third_party=1 path=<game_dir>\DINPUT8.dll
+precheck,module_dxgi,,,,,,,,,,,1,loaded,system=1 third_party=0 path=%SystemRoot%\System32\dxgi.dll
+precheck,module_d3d12,,,,,,,,,,,1,loaded,system=1 third_party=0 path=%SystemRoot%\System32\d3d12.dll
+precheck,module_d3d11,,,,,,,,,,,1,loaded,system=1 third_party=0 path=%SystemRoot%\System32\d3d11.dll
+runtime,frame_callback,,1134,,,,,15800.0,27000.0,36000.0,17620.0,688.20,max_us,Vespera pipeline per Present (skipped=3)

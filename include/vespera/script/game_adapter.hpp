@@ -29,7 +29,7 @@
 
 namespace vespera::script {
 
-inline constexpr uint32_t kGameAdapterAbiVersion = 1;
+inline constexpr uint32_t kGameAdapterAbiVersion = 2; // 2: [memory] tuning fields
 
 struct AdapterContext {
     memory::IMemoryAccessor& memory;
@@ -37,6 +37,10 @@ struct AdapterContext {
     net::StateSyncBus& sync_bus;
     memory::MemoryWatcher* watcher{nullptr}; // optional; game thread only
     Logger* logger{nullptr};                 // optional
+    // [memory] settings, for adapters that own extra LocalMemoryAccessors /
+    // AddressProbeSets (ctx.memory already has the TTL applied).
+    uint32_t negative_cache_ttl_ms{memory::LocalMemoryAccessor::kDefaultNegativeCacheTtlMs};
+    uint32_t max_consecutive_failures{3};
 };
 
 class IGameAdapter {

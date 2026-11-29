@@ -25,6 +25,7 @@ add_library(vespera_core STATIC
     src/common/seh_guard.h
     src/memory/win_memory_util.hpp
     src/memory/accessor_local.cpp
+    src/memory/probe_set.cpp
     src/memory/accessor_external.cpp
     src/memory/scanner_simd.cpp
     src/memory/pointer_chain.cpp

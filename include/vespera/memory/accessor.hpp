@@ -71,23 +71,37 @@ protected:
 // consumed by the faulting read is re-armed before returning. Writes are
 // always validated with a fresh VirtualQuery (never cached). The cache is
 // per-instance, thread-safe, and not copied with the accessor.
+//
+// Negative cache: when VirtualQuery reports a range unreadable (MEM_FREE,
+// MEM_RESERVE, PAGE_NOACCESS, PAGE_GUARD, ...), the offending region is kept
+// as an Invalid slot for negative_cache_ttl_ms (default 100 ms). Reads that
+// overlap an unexpired Invalid slot fail with AccessDenied without a syscall
+// and without touching the memory; after expiry the next read re-validates.
+// A TTL of 0 disables it (pre-M7 behaviour). Trade-off: memory allocated at a
+// just-freed address is refused for at most one TTL.
 class LocalMemoryAccessor final : public IMemoryAccessor {
 public:
     static constexpr std::size_t kReadCacheSize = 16;
+    static constexpr uint32_t kDefaultNegativeCacheTtlMs = 100;
 
     LocalMemoryAccessor() = default;
     ~LocalMemoryAccessor() override = default;
-    LocalMemoryAccessor(const LocalMemoryAccessor&) noexcept : IMemoryAccessor() {}
+    // The cache is never copied; the negative-cache TTL setting is.
+    LocalMemoryAccessor(const LocalMemoryAccessor& other) noexcept
+        : IMemoryAccessor(), negative_ttl_ms_(other.negative_cache_ttl_ms()) {}
     LocalMemoryAccessor& operator=(const LocalMemoryAccessor& other) noexcept {
         if (this != &other) {
             clear_read_cache();
+            set_negative_cache_ttl_ms(other.negative_cache_ttl_ms());
         }
         return *this;
     }
-    LocalMemoryAccessor(LocalMemoryAccessor&&) noexcept : IMemoryAccessor() {}
+    LocalMemoryAccessor(LocalMemoryAccessor&& other) noexcept
+        : IMemoryAccessor(), negative_ttl_ms_(other.negative_cache_ttl_ms()) {}
     LocalMemoryAccessor& operator=(LocalMemoryAccessor&& other) noexcept {
         if (this != &other) {
             clear_read_cache();
+            set_negative_cache_ttl_ms(other.negative_cache_ttl_ms());
         }
         return *this;
     }
@@ -104,25 +118,39 @@ public:
     // (including untouched guard pages) instead of the SEH fallback.
     void clear_read_cache() const noexcept;
 
-    // Number of reads served from the cache / validated with VirtualQuery
-    // since construction (diagnostics and tests).
+    // Read counters since construction (diagnostics and tests):
+    //   hits          = served by a Valid slot (hit_valid)
+    //   negative_hits = refused by an unexpired Invalid slot (hit_negative)
+    //   misses        = validated with VirtualQuery (miss_vq)
     [[nodiscard]] uint64_t read_cache_hits() const noexcept;
+    [[nodiscard]] uint64_t read_cache_negative_hits() const noexcept;
     [[nodiscard]] uint64_t read_cache_misses() const noexcept;
 
+    // 0 disables the negative cache. Takes effect for later reads; existing
+    // Invalid slots keep their expiry.
+    void set_negative_cache_ttl_ms(uint32_t ttl_ms) noexcept { negative_ttl_ms_.store(ttl_ms, std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t negative_cache_ttl_ms() const noexcept { return negative_ttl_ms_.load(std::memory_order_relaxed); }
+
 private:
+    enum class SlotState : uint8_t { Empty, Valid, Invalid };
+    enum class Lookup : uint8_t { Miss, Valid, Invalid };
     struct CachedSpan {
         Address begin{0};
-        Address end{0}; // exclusive; begin == end means empty slot
+        Address end{0}; // exclusive
+        SlotState state{SlotState::Empty};
+        uint64_t expire_ms{0}; // GetTickCount64 deadline; Invalid slots only
     };
-    [[nodiscard]] bool cache_contains(Address addr, std::size_t len) const noexcept;
-    void cache_insert(Address begin, Address end) const noexcept;
+    [[nodiscard]] Lookup cache_lookup(Address addr, std::size_t len) const noexcept;
+    void cache_insert(Address begin, Address end, SlotState state, uint64_t expire_ms) const noexcept;
     void cache_evict_overlapping(Address addr, std::size_t len) const noexcept;
 
     mutable std::shared_mutex cache_mutex_;
     mutable std::array<CachedSpan, kReadCacheSize> cache_{};
     mutable std::size_t cache_next_{0};
     mutable std::atomic<uint64_t> cache_hits_{0};
+    mutable std::atomic<uint64_t> cache_negative_hits_{0};
     mutable std::atomic<uint64_t> cache_misses_{0};
+    std::atomic<uint32_t> negative_ttl_ms_{kDefaultNegativeCacheTtlMs};
 };
 
 // Cross-process accessor owning a process HANDLE.

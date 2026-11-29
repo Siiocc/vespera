@@ -5,6 +5,12 @@
 // swap chains, so it also sees DX12 frames (then native_device is nullptr,
 // because a D3D12 swap chain has no ID3D11Device).
 //
+// Engine-agnostic: the main module comes from GetModuleHandleW(nullptr), so the
+// same DLL also probes other DXGI games, e.g. Devil May Cry 5's DevilMayCry5.exe
+// (Capcom RE Engine, M7). The CSV also records where dinput8.dll / dxgi.dll /
+// d3d12.dll / d3d11.dll were mapped from (a non-system dinput8.dll is typically
+// a third-party loader such as REFramework; it is only reported, never touched).
+//
 // Never writes target memory and registers nothing on the StateSyncBus.
 //
 // on_attach() (bootstrap thread, no render-thread work):
@@ -18,13 +24,19 @@
 //       - SIMD signature scan of the main module's executable sections with
 //         the generic x64 prologue "48 89 5C 24 ? 57 48 83 EC ?"
 //         (scalar / sse2 / avx2: median ms, GiB/s, speedup, hit count; the
-//         three hit counts must agree);
+//         three hit counts must agree; when it matches fewer than
+//         kMinPrologueHits times, the image is also scanned with the fallback
+//         prologue "40 53 48 83 EC ?" (push rbx; sub rsp, imm8));
 //       - read-cache ablation on the probe set: 2,000 read<uint64_t> with
 //         clear_read_cache() before every read (VirtualQuery path) vs 2,000
 //         cached reads (16-slot VAD region cache) -> p50/p95/p99/mean ns.
 // on_game_tick(): counts frames with native_device != nullptr, records the
 //   frame interval and runs a light read-only probe (16 cached reads over the
 //   probe set, i.e. a simulated multi-level pointer monitor), timing it.
+//   The probe set is a memory::AddressProbeSet: an address that fails
+//   ctx.max_consecutive_failures times in a row (0 = never) is retired, and
+//   the plugin's accessors use ctx.negative_cache_ttl_ms (0 = off), so a heap
+//   block the game frees stops costing a VirtualQuery per frame.
 // on_detach(): stops and joins the worker, writes the CSV, logs a summary.
 //
 // CSV output: %VESPERA_UE5_PROBE_CSV% if the probe process has it, otherwise
@@ -43,6 +55,7 @@
 #include <intrin.h>
 
 #include "vespera/memory/accessor.hpp"
+#include "vespera/memory/probe_set.hpp"
 #include "vespera/memory/scanner.hpp"
 #include "vespera/script/game_adapter.hpp"
 
@@ -67,6 +80,8 @@ using namespace vespera;
 namespace fs = std::filesystem;
 
 constexpr const char* kProloguePattern = "48 89 5C 24 ? 57 48 83 EC ?";
+constexpr const char* kFallbackPattern = "40 53 48 83 EC ?";
+constexpr std::size_t kMinPrologueHits = 1000;
 constexpr std::size_t kProbeAddresses = 8;     // 2 image + 6 heap regions
 constexpr std::size_t kAblationReads = 2000;
 constexpr std::size_t kScanIterations = 5;
@@ -123,6 +138,32 @@ fs::path csv_output_path() {
     return fs::temp_directory_path(ec) / name;
 }
 
+// Where a well-known module was mapped from; system = inside GetSystemDirectoryW().
+struct ModuleOrigin {
+    const char* key{""};
+    bool loaded{false};
+    bool system{false};
+    std::string path;
+};
+
+ModuleOrigin module_origin(const wchar_t* file, const char* key) {
+    ModuleOrigin o;
+    o.key = key;
+    HMODULE m = ::GetModuleHandleW(file);
+    if (m == nullptr) return o;
+    o.loaded = true;
+    const fs::path p = module_path(m);
+    o.path = utf8(p.wstring());
+    std::replace(o.path.begin(), o.path.end(), ',', ';'); // keep the CSV note a single field
+    wchar_t sys[MAX_PATH];
+    const UINT n = ::GetSystemDirectoryW(sys, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        const std::wstring dir = p.parent_path().wstring();
+        o.system = ::CompareStringOrdinal(dir.c_str(), -1, std::wstring(sys, n).c_str(), -1, TRUE) == CSTR_EQUAL;
+    }
+    return o;
+}
+
 struct ScanRow {
     memory::ScanBackend requested{memory::ScanBackend::Scalar};
     memory::ScanBackend actual{memory::ScanBackend::Scalar};
@@ -156,6 +197,13 @@ public:
             module_name_ = utf8(module_path(main_module).filename().wstring());
             d3d12_loaded_ = ::GetModuleHandleW(L"d3d12.dll") != nullptr;
             d3d11_loaded_ = ::GetModuleHandleW(L"d3d11.dll") != nullptr;
+            origins_ = {module_origin(L"dinput8.dll", "dinput8"), module_origin(L"dxgi.dll", "dxgi"),
+                        module_origin(L"d3d12.dll", "d3d12"), module_origin(L"d3d11.dll", "d3d11")};
+
+            negative_ttl_ms_ = ctx.negative_cache_ttl_ms;
+            max_failures_ = ctx.max_consecutive_failures;
+            probe_mem_.set_negative_cache_ttl_ms(negative_ttl_ms_);
+            frame_mem_.set_negative_cache_ttl_ms(negative_ttl_ms_);
 
             auto image = probe_mem_.get_module_region("");
             if (!image) return make_error(image.code(), "main module region: " + image.error().message);
@@ -164,6 +212,7 @@ public:
             pick_probe_addresses();
             if (probe_set_.empty()) return make_error(ErrorCode::NotFound, "no readable probe addresses found");
             calibrate_tsc();
+            frame_set_ = memory::AddressProbeSet(probe_set_, max_failures_);
 
             frame_interval_ms_.reserve(kMaxFrameSamples);
             frame_probe_ns_.reserve(kMaxFrameSamples);
@@ -176,6 +225,10 @@ public:
                 "csv='{}'",
                 module_name_, mib(image_.size), vad_regions_, committed_mib_, probe_set_.size(), heap_candidates_,
                 utf8(csv_path_.wstring()));
+            log("ue5_probe memory: negative_cache_ttl_ms={} max_consecutive_failures={}", negative_ttl_ms_, max_failures_);
+            for (const ModuleOrigin& o : origins_) {
+                log("ue5_probe module {}: loaded={} system={} path='{}'", o.key, o.loaded ? 1 : 0, o.system ? 1 : 0, o.path);
+            }
             worker_ = std::thread([this] { run_measurements(); });
             return ok();
         } catch (...) {
@@ -192,16 +245,18 @@ public:
         if (record && frame.frame_index > 0 && frame.delta_seconds > 0.0) {
             frame_interval_ms_.push_back(frame.delta_seconds * 1000.0);
         }
-        // Simulated multi-level pointer monitor: 16 cached read-only loads.
-        uint64_t sink = 0;
+        // Simulated multi-level pointer monitor: 16 cached read-only loads over
+        // the active probe addresses (circuit breaker retires dead ones).
         const uint64_t p0 = __rdtsc();
-        for (std::size_t i = 0; i < kFrameReads; ++i) {
-            auto v = frame_mem_.read<uint64_t>(probe_set_[(frame_reads_cursor_ + i) % probe_set_.size()]);
-            if (v) sink ^= *v; else frame_read_failures_.fetch_add(1, std::memory_order_relaxed);
-        }
+        const memory::AddressProbeSet::Round round = frame_set_.read_round(frame_mem_, kFrameReads);
         const uint64_t p1 = __rdtsc();
-        frame_reads_cursor_ = (frame_reads_cursor_ + 1) % probe_set_.size();
-        sink_ ^= sink;
+        sink_ ^= round.checksum;
+        if (round.failures != 0) frame_read_failures_.fetch_add(round.failures, std::memory_order_relaxed);
+        if (round.retired_now != 0) {
+            log("ue5_probe breaker: retired {} probe address(es) after {} consecutive failures (frame {}, active {}/{})",
+                round.retired_now, max_failures_, frames_.load(std::memory_order_relaxed), frame_set_.active_count(),
+                frame_set_.size());
+        }
         if (record) {
             frame_probe_ns_.push_back(static_cast<double>(p1 - p0) * ns_per_tick_);
             frame_callback_ns_.push_back(static_cast<double>(__rdtsc() - t0) * ns_per_tick_);
@@ -315,13 +370,20 @@ private:
                 mib(exec_bytes_), scan_[0].gib_s, scan_[1].gib_s, scan_[2].gib_s, scan_[0].hits, scan_[1].hits,
                 scan_[2].hits, hits_consistent() ? "yes" : "NO", uncached_.p50, cached_.p50,
                 cached_.p50 > 0.0 ? uncached_.p50 / cached_.p50 : 0.0);
+            if (has_alt_scan_) {
+                log("ue5_probe fallback prologue '{}' (primary hits < {}): scalar={:.2f} sse2={:.2f} avx2={:.2f} GiB/s "
+                    "hits={}/{}/{}",
+                    kFallbackPattern, kMinPrologueHits, scan_alt_[0].gib_s, scan_alt_[1].gib_s, scan_alt_[2].gib_s,
+                    scan_alt_[0].hits, scan_alt_[1].hits, scan_alt_[2].hits);
+            }
             write_csv(false);
         } catch (...) {
             log("ue5_probe: measurement worker failed");
         }
     }
 
-    bool hits_consistent() const { return scan_[0].hits == scan_[1].hits && scan_[1].hits == scan_[2].hits; }
+    static bool consistent(const std::array<ScanRow, 3>& s) { return s[0].hits == s[1].hits && s[1].hits == s[2].hits; }
+    bool hits_consistent() const { return consistent(scan_) && (!has_alt_scan_ || consistent(scan_alt_)); }
 
     bool measure_scan() {
         memory::RegionFilter exec;
@@ -343,7 +405,16 @@ private:
             exec_bytes_ += r.size;
             buffers.push_back(std::move(buf));
         }
-        auto pattern = memory::Pattern::compile(kProloguePattern);
+        if (!scan_pattern(kProloguePattern, buffers, scan_)) return false;
+        if (scan_[0].hits < kMinPrologueHits) {
+            if (!scan_pattern(kFallbackPattern, buffers, scan_alt_)) return false;
+            has_alt_scan_ = true;
+        }
+        return true;
+    }
+
+    bool scan_pattern(const char* text, const std::vector<std::vector<uint8_t>>& buffers, std::array<ScanRow, 3>& rows) {
+        auto pattern = memory::Pattern::compile(text);
         if (!pattern) return false;
         std::vector<std::size_t> out;
         out.reserve(1u << 20);
@@ -360,14 +431,14 @@ private:
                     hits += memory::PatternScanner::find_in_buffer(buf, *pattern, 0, backends[b], out);
                 }
                 ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-                scan_[b].hits = hits;
+                rows[b].hits = hits;
             }
-            scan_[b].requested = backends[b];
-            scan_[b].actual = memory::PatternScanner::resolve_backend(backends[b]);
-            scan_[b].median_ms = percentile(ms, 50.0);
-            scan_[b].gib_s = scan_[b].median_ms > 0.0
-                                 ? static_cast<double>(exec_bytes_) / (1024.0 * 1024.0 * 1024.0) / (scan_[b].median_ms / 1000.0)
-                                 : 0.0;
+            rows[b].requested = backends[b];
+            rows[b].actual = memory::PatternScanner::resolve_backend(backends[b]);
+            rows[b].median_ms = percentile(ms, 50.0);
+            rows[b].gib_s = rows[b].median_ms > 0.0
+                                ? static_cast<double>(exec_bytes_) / (1024.0 * 1024.0 * 1024.0) / (rows[b].median_ms / 1000.0)
+                                : 0.0;
         }
         return true;
     }
@@ -425,22 +496,35 @@ private:
                 f << line << '\n';
             };
             const unsigned pid = ::GetCurrentProcessId();
+            row("config,negative_cache_ttl_ms,,,,,,,,,,,%u,ms,0 = negative cache off", negative_ttl_ms_);
+            row("config,max_consecutive_failures,,,,,,,,,,,%u,failures,0 = probe circuit breaker off", max_failures_);
             row("process,vad_region_count,,,,,,,,,,,%zu,regions,pid=%u module=%s", vad_regions_, pid, module_name_.c_str());
             row("process,committed_mib,,,,,,,,,,,%.3f,MiB,committed readable image+private+mapped", committed_mib_);
             row("process,image_mib,,,,,,,,,,,%.3f,MiB,base=0x%llx", mib(image_.size),
                 static_cast<unsigned long long>(image_.base));
             row("process,graphics_api,,,,,,,,,,,%d,d3d_version,d3d12_loaded=%d d3d11_loaded=%d (12 when d3d12.dll is mapped)",
                 d3d12_loaded_ ? 12 : 11, d3d12_loaded_ ? 1 : 0, d3d11_loaded_ ? 1 : 0);
+            for (const ModuleOrigin& o : origins_) {
+                // Observed at on_attach, i.e. after injection: vespera_runtime.dll itself imports d3d11.dll.
+                const bool own_import = std::string_view(o.key) == "d3d11";
+                row("process,module_%s,,,,,,,,,,,%d,loaded,system=%d third_party=%d path=%s%s", o.key, o.loaded ? 1 : 0,
+                    o.system ? 1 : 0, (o.loaded && !o.system) ? 1 : 0, o.loaded ? o.path.c_str() : "-",
+                    own_import ? " (after injection; vespera_runtime.dll imports d3d11.dll)" : "");
+            }
             const bool done = measured_.load(std::memory_order_acquire);
             if (done) {
                 row("process,exec_mib,,,,,,,,,,,%.3f,MiB,executable image sections scanned unreadable_chunks=%zu",
                     mib(exec_bytes_), unreadable_chunks_);
-                for (const ScanRow& s : scan_) {
-                    row("scan,x64_prologue,%s,%zu,%.4f,%.4f,%.3f,%zu,,,,,,,pattern=\"%s\" actual=%s consistent=%d",
-                        backend_name(s.requested), kScanIterations, s.median_ms, s.gib_s,
-                        s.median_ms > 0.0 ? scan_[0].median_ms / s.median_ms : 0.0, s.hits, kProloguePattern,
-                        backend_name(s.actual), hits_consistent() ? 1 : 0);
-                }
+                auto scan_rows = [&](const char* name, const char* pat, const std::array<ScanRow, 3>& rows) {
+                    for (const ScanRow& s : rows) {
+                        row("scan,%s,%s,%zu,%.4f,%.4f,%.3f,%zu,,,,,,,pattern=\"%s\" actual=%s consistent=%d", name,
+                            backend_name(s.requested), kScanIterations, s.median_ms, s.gib_s,
+                            s.median_ms > 0.0 ? rows[0].median_ms / s.median_ms : 0.0, s.hits, pat,
+                            backend_name(s.actual), consistent(rows) ? 1 : 0);
+                    }
+                };
+                scan_rows("x64_prologue", kProloguePattern, scan_);
+                if (has_alt_scan_) scan_rows("x64_prologue_fallback", kFallbackPattern, scan_alt_);
                 const double speedup = cached_.p50 > 0.0 ? uncached_.p50 / cached_.p50 : 0.0;
                 row("read_cache,uncached_virtualquery,,%zu,,,,,%.1f,%.1f,%.1f,%.1f,%zu,reads_ok,failed=%zu probes=%zu "
                     "(image=%zu heap=%zu)",
@@ -470,6 +554,23 @@ private:
                     static_cast<unsigned long long>(frame_read_failures_.load()), kFrameReads,
                     static_cast<unsigned long long>(frame_mem_.read_cache_hits()),
                     static_cast<unsigned long long>(frame_mem_.read_cache_misses()));
+                row("frame,cache_hit_valid,,,,,,,,,,,%llu,reads,served by a Valid 16-slot span",
+                    static_cast<unsigned long long>(frame_mem_.read_cache_hits()));
+                row("frame,cache_hit_negative,,,,,,,,,,,%llu,reads,refused by an unexpired Invalid span (no VirtualQuery)",
+                    static_cast<unsigned long long>(frame_mem_.read_cache_negative_hits()));
+                row("frame,cache_miss_vq,,,,,,,,,,,%llu,reads,validated with VirtualQuery",
+                    static_cast<unsigned long long>(frame_mem_.read_cache_misses()));
+                std::string retired;
+                for (std::size_t i = 0; i < frame_set_.size(); ++i) {
+                    if (!frame_set_.retired(i)) continue;
+                    char a[32];
+                    std::snprintf(a, sizeof(a), "%s0x%llx", retired.empty() ? "" : " ",
+                                  static_cast<unsigned long long>(frame_set_.address(i)));
+                    retired += a;
+                }
+                row("frame,retired_addrs,,,,,,,,,,,%zu,addresses,active=%zu/%zu max_consecutive_failures=%u retired=%s",
+                    frame_set_.retired_count(), frame_set_.active_count(), frame_set_.size(), max_failures_,
+                    retired.empty() ? "-" : retired.c_str());
                 row("frame,adapter_callback,,%zu,,,,,%.1f,%.1f,%.1f,%.1f,,ns,ue5_probe on_game_tick cost",
                     frame_callback_ns_.size(), percentile(frame_callback_ns_, 50.0),
                     percentile(frame_callback_ns_, 95.0), percentile(frame_callback_ns_, 99.0),
@@ -484,10 +585,13 @@ private:
     script::AdapterContext* ctx_{nullptr};
     memory::LocalMemoryAccessor probe_mem_; // bootstrap + worker thread
     memory::LocalMemoryAccessor frame_mem_; // render thread only
+    uint32_t negative_ttl_ms_{memory::LocalMemoryAccessor::kDefaultNegativeCacheTtlMs};
+    uint32_t max_failures_{0};
     fs::path csv_path_;
     std::string module_name_;
     bool d3d12_loaded_{false};
     bool d3d11_loaded_{false};
+    std::array<ModuleOrigin, 4> origins_{};
     memory::MemoryRegion image_{};
     std::size_t vad_regions_{0};
     double committed_mib_{0.0};
@@ -503,6 +607,8 @@ private:
     std::size_t exec_bytes_{0};
     std::size_t unreadable_chunks_{0};
     std::array<ScanRow, 3> scan_{};
+    std::array<ScanRow, 3> scan_alt_{};
+    bool has_alt_scan_{false};
     LatencyRow uncached_{}, cached_{};
     uint64_t cached_hits_{0};
     std::atomic<uint64_t> sink_{0};
@@ -511,7 +617,7 @@ private:
     std::atomic<uint64_t> frames_{0};
     std::atomic<uint64_t> device_frames_{0};
     std::atomic<uint64_t> frame_read_failures_{0};
-    std::size_t frame_reads_cursor_{0};
+    memory::AddressProbeSet frame_set_;
     std::vector<double> frame_interval_ms_;
     std::vector<double> frame_probe_ns_;
     std::vector<double> frame_callback_ns_;

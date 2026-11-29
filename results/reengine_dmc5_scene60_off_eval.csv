@@ -1,0 +1,37 @@
+record,case,backend,iterations,median_ms,throughput_gib_s,speedup_vs_scalar,hits,p50_ns,p95_ns,p99_ns,mean_ns,value,unit,note
+config,negative_cache_ttl_ms,,,,,,,,,,,0,ms,0 = negative cache off
+config,max_consecutive_failures,,,,,,,,,,,0,failures,0 = probe circuit breaker off
+process,vad_region_count,,,,,,,,,,,18618,regions,pid=23488 module=DevilMayCry5.exe
+process,committed_mib,,,,,,,,,,,9298.664,MiB,committed readable image+private+mapped
+process,image_mib,,,,,,,,,,,132.684,MiB,base=0x7ff7030f0000
+process,graphics_api,,,,,,,,,,,12,d3d_version,d3d12_loaded=1 d3d11_loaded=1 (12 when d3d12.dll is mapped)
+process,module_dinput8,,,,,,,,,,,1,loaded,system=0 third_party=1 path=<game_dir>\DINPUT8.dll
+process,module_dxgi,,,,,,,,,,,1,loaded,system=1 third_party=0 path=%SystemRoot%\System32\dxgi.dll
+process,module_d3d12,,,,,,,,,,,1,loaded,system=1 third_party=0 path=%SystemRoot%\System32\d3d12.dll
+process,module_d3d11,,,,,,,,,,,1,loaded,system=1 third_party=0 path=%SystemRoot%\System32\d3d11.dll (after injection; vespera_runtime.dll imports d3d11.dll)
+process,exec_mib,,,,,,,,,,,69.305,MiB,executable image sections scanned unreadable_chunks=0
+scan,x64_prologue,scalar,5,86.4132,0.7832,1.000,23571,,,,,,,pattern="48 89 5C 24 ? 57 48 83 EC ?" actual=scalar consistent=1
+scan,x64_prologue,sse2,5,11.0099,6.1472,7.849,23571,,,,,,,pattern="48 89 5C 24 ? 57 48 83 EC ?" actual=sse2 consistent=1
+scan,x64_prologue,avx2,5,10.0411,6.7403,8.606,23571,,,,,,,pattern="48 89 5C 24 ? 57 48 83 EC ?" actual=avx2 consistent=1
+read_cache,uncached_virtualquery,,2000,,,,,996.5,21485.7,29098.6,3654.4,2000,reads_ok,failed=0 probes=8 (image=2 heap=6)
+read_cache,cached_16slot,,2000,,,,,53.0,76.4,108.5,55.6,2000,reads_ok,failed=0 cache_hits=2000
+read_cache,speedup_p50,,,,,,,,,,,18.820,x,uncached_p50/cached_p50 (mean ratio 65.743)
+frame,frames,,,,,,,,,,,12883,frames,
+frame,native_device_pct,,,,,,,,,,,0.000,%,device_frames=0 (ID3D11Device per Present; 0 is expected on DX12)
+frame,fps,,,,,,,,,,,214.531,fps,from Present delta_seconds
+frame,mspf,,12882,,,,,4765950.0,6176410.0,7218177.0,4661337.6,4.7660,ms,frame interval quantiles in ns; value = p50 ms
+frame,probe_16_reads,,12883,,,,,4252.6,6593.4,11497.3,4764.0,0,read_failures,16 reads per frame cache_hits=206136 cache_misses=8
+frame,cache_hit_valid,,,,,,,,,,,206136,reads,served by a Valid 16-slot span
+frame,cache_hit_negative,,,,,,,,,,,0,reads,refused by an unexpired Invalid span (no VirtualQuery)
+frame,cache_miss_vq,,,,,,,,,,,8,reads,validated with VirtualQuery
+frame,retired_addrs,,,,,,,,,,,0,addresses,active=8/8 max_consecutive_failures=0 retired=-
+frame,adapter_callback,,12883,,,,,4741.3,7424.7,17110.3,5309.9,,ns,ue5_probe on_game_tick cost
+frame,measurements,,,,,,,,,,,1,complete,
+runtime,inject_ms,,,,,,,,,,,5.494,ms,pid=23488
+runtime,unload_ms,,,,,,,,,,,130.801,ms,module_unloaded=1 target_alive=1
+runtime,present_hook,,,,,,,,,,,1,ok,graphics_api=D3D12 probe_driver=hardware first_frame=1
+precheck,module_dinput8,,,,,,,,,,,1,loaded,system=0 third_party=1 path=<game_dir>\DINPUT8.dll
+precheck,module_dxgi,,,,,,,,,,,1,loaded,system=1 third_party=0 path=%SystemRoot%\System32\dxgi.dll
+precheck,module_d3d12,,,,,,,,,,,1,loaded,system=1 third_party=0 path=%SystemRoot%\System32\d3d12.dll
+precheck,module_d3d11,,,,,,,,,,,1,loaded,system=1 third_party=0 path=%SystemRoot%\System32\d3d11.dll
+runtime,frame_callback,,12883,,,,,8100.0,13200.0,31300.0,9040.0,142.90,max_us,Vespera pipeline per Present (skipped=2)

@@ -30,9 +30,12 @@ Result<void> check_user_range(Address addr, std::size_t len) {
 // and has the requested access. Sets `touches_code` when any page is executable.
 // On success `span_out` (optional) receives the contiguous run of validated
 // regions [first region base, last region end), which covers the range.
+// When a page is refused because of its state / protection, `bad_begin` /
+// `bad_end` (optional) receive that VirtualQuery region (the negative-cache span).
 // The caller must have passed check_user_range first.
 Result<void> validate_range(Address addr, std::size_t len, Access access, bool* touches_code,
-                            Address* span_begin = nullptr, Address* span_end = nullptr) {
+                            Address* span_begin = nullptr, Address* span_end = nullptr,
+                            Address* bad_begin = nullptr, Address* bad_end = nullptr) {
     Address cursor = addr;
     const Address end = addr + len;
     while (cursor < end) {
@@ -42,6 +45,10 @@ Result<void> validate_range(Address addr, std::size_t len, Access access, bool* 
         }
         const bool ok = access == Access::Read ? detail::mbi_readable(mbi) : detail::mbi_writable(mbi);
         if (!ok) {
+            if (bad_begin != nullptr && bad_end != nullptr) {
+                *bad_begin = reinterpret_cast<Address>(mbi.BaseAddress);
+                *bad_end = *bad_begin + mbi.RegionSize;
+            }
             return make_error(ErrorCode::AccessDenied, access == Access::Read ? "page not readable" : "page not writable");
         }
         if (touches_code != nullptr && detail::mbi_executable(mbi)) {
@@ -118,29 +125,34 @@ Result<HMODULE> find_module(std::string_view module_name) {
 
 } // namespace
 
-bool LocalMemoryAccessor::cache_contains(Address addr, std::size_t len) const noexcept {
+LocalMemoryAccessor::Lookup LocalMemoryAccessor::cache_lookup(Address addr, std::size_t len) const noexcept {
     const Address last = addr + len - 1; // len >= 1, range checked: no wrap
+    bool valid = false;
+    uint64_t now = 0; // read lazily: only Invalid slots need the clock
     std::shared_lock lock(cache_mutex_);
     for (const CachedSpan& span : cache_) {
-        if (addr >= span.begin && last < span.end) {
-            return true;
+        if (span.state == SlotState::Valid) {
+            if (addr >= span.begin && last < span.end) valid = true;
+        } else if (span.state == SlotState::Invalid && addr < span.end && last >= span.begin) {
+            if (now == 0) now = ::GetTickCount64();
+            if (now < span.expire_ms) return Lookup::Invalid; // overlaps an unreadable region
         }
     }
-    return false;
+    return valid ? Lookup::Valid : Lookup::Miss;
 }
 
-void LocalMemoryAccessor::cache_insert(Address begin, Address end) const noexcept {
+void LocalMemoryAccessor::cache_insert(Address begin, Address end, SlotState state, uint64_t expire_ms) const noexcept {
     if (end <= begin) {
         return;
     }
     std::unique_lock lock(cache_mutex_);
     for (CachedSpan& span : cache_) {
-        if (span.begin == begin) { // same region queried again: refresh its extent
-            span.end = end;
+        if (span.state != SlotState::Empty && span.begin == begin) { // same region queried again: refresh it
+            span = CachedSpan{begin, end, state, expire_ms};
             return;
         }
     }
-    cache_[cache_next_] = CachedSpan{begin, end};
+    cache_[cache_next_] = CachedSpan{begin, end, state, expire_ms};
     cache_next_ = (cache_next_ + 1) % kReadCacheSize;
 }
 
@@ -148,7 +160,7 @@ void LocalMemoryAccessor::cache_evict_overlapping(Address addr, std::size_t len)
     const Address last = addr + len - 1;
     std::unique_lock lock(cache_mutex_);
     for (CachedSpan& span : cache_) {
-        if (span.end > span.begin && addr < span.end && last >= span.begin) {
+        if (span.state == SlotState::Valid && addr < span.end && last >= span.begin) {
             span = CachedSpan{};
         }
     }
@@ -164,6 +176,10 @@ uint64_t LocalMemoryAccessor::read_cache_hits() const noexcept {
     return cache_hits_.load(std::memory_order_relaxed);
 }
 
+uint64_t LocalMemoryAccessor::read_cache_negative_hits() const noexcept {
+    return cache_negative_hits_.load(std::memory_order_relaxed);
+}
+
 uint64_t LocalMemoryAccessor::read_cache_misses() const noexcept {
     return cache_misses_.load(std::memory_order_relaxed);
 }
@@ -175,19 +191,31 @@ Result<void> LocalMemoryAccessor::read_bytes(Address addr, std::span<std::byte> 
     if (auto valid = check_user_range(addr, out.size()); !valid) {
         return valid;
     }
-    // Fast path: the range lies inside a span VirtualQuery already reported
-    // readable. Slow path: validate (refusing guard / no-access / uncommitted
-    // pages before touching them) and remember the validated span.
-    if (cache_contains(addr, out.size())) {
+    // Fast paths: the range lies inside a span VirtualQuery already reported
+    // readable (Valid), or overlaps a region it reported unreadable less than
+    // one TTL ago (Invalid: refused without a syscall or a dereference).
+    // Slow path: validate (refusing guard / no-access / uncommitted pages
+    // before touching them) and remember the validated or refused region.
+    const Lookup hit = cache_lookup(addr, out.size());
+    if (hit == Lookup::Invalid) {
+        cache_negative_hits_.fetch_add(1, std::memory_order_relaxed);
+        return make_error(ErrorCode::AccessDenied, "page not readable (negative cache)");
+    }
+    if (hit == Lookup::Valid) {
         cache_hits_.fetch_add(1, std::memory_order_relaxed);
     } else {
         cache_misses_.fetch_add(1, std::memory_order_relaxed);
-        Address span_begin = 0;
-        Address span_end = 0;
-        if (auto valid = validate_range(addr, out.size(), Access::Read, nullptr, &span_begin, &span_end); !valid) {
+        Address span_begin = 0, span_end = 0, bad_begin = 0, bad_end = 0;
+        if (auto valid = validate_range(addr, out.size(), Access::Read, nullptr, &span_begin, &span_end, &bad_begin,
+                                        &bad_end);
+            !valid) {
+            const uint32_t ttl = negative_cache_ttl_ms();
+            if (ttl != 0 && bad_end > bad_begin) {
+                cache_insert(bad_begin, bad_end, SlotState::Invalid, ::GetTickCount64() + ttl);
+            }
             return valid;
         }
-        cache_insert(span_begin, span_end);
+        cache_insert(span_begin, span_end, SlotState::Valid, 0);
     }
     // The page may be freed / decommitted / re-protected after validation (or
     // after it was cached): the SEH guard turns that into AccessDenied instead

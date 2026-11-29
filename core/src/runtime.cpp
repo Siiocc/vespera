@@ -135,7 +135,7 @@ std::string expand_pid(std::string value) {
     return value;
 }
 
-enum class Section : uint8_t { None, Net, Hook, Script, Runtime, Unknown };
+enum class Section : uint8_t { None, Net, Hook, Script, Runtime, Memory, Unknown };
 
 Section section_of(std::string_view name) {
     const std::string s = lower(name);
@@ -143,6 +143,7 @@ Section section_of(std::string_view name) {
     if (s == "hook") return Section::Hook;
     if (s == "script") return Section::Script;
     if (s == "runtime") return Section::Runtime;
+    if (s == "memory") return Section::Memory;
     return Section::Unknown;
 }
 
@@ -153,10 +154,12 @@ Section home_of(std::string_view key) {
     static constexpr std::string_view kHook[] = {"hook_mode", "hook_module", "hook_symbol", "hook_pattern"};
     static constexpr std::string_view kScript[] = {"plugin_dll", "lua_script"};
     static constexpr std::string_view kRuntime[] = {"log_file", "enable_hotkey"};
+    static constexpr std::string_view kMemory[] = {"negative_cache_ttl_ms", "max_consecutive_failures"};
     for (auto k : kNet) if (k == key) return Section::Net;
     for (auto k : kHook) if (k == key) return Section::Hook;
     for (auto k : kScript) if (k == key) return Section::Script;
     for (auto k : kRuntime) if (k == key) return Section::Runtime;
+    for (auto k : kMemory) if (k == key) return Section::Memory;
     return Section::None;
 }
 
@@ -219,6 +222,14 @@ Result<void> apply_key(RuntimeConfig& c, const std::string& key, const std::stri
         auto v = parse_bool(value, line, key);
         if (!v) return v.error();
         c.enable_hotkey = *v;
+    } else if (key == "negative_cache_ttl_ms") {
+        auto v = parse_uint(value, line, key, 0, 600'000);
+        if (!v) return v.error();
+        c.negative_cache_ttl_ms = static_cast<uint32_t>(*v);
+    } else if (key == "max_consecutive_failures") {
+        auto v = parse_uint(value, line, key, 0, 1'000'000);
+        if (!v) return v.error();
+        c.max_consecutive_failures = static_cast<uint32_t>(*v);
     }
     return ok();
 }
@@ -373,12 +384,15 @@ Result<void> RuntimeContext::Impl::build() {
                 config.source_path.string(), to_string(config.backend), to_string(config.role),
                 to_string(config.hook_mode));
     for (const std::string& w : config.warnings) logger.warn("[init] config warning: {}", w);
+    logger.info("[init] memory: negative_cache_ttl_ms={} max_consecutive_failures={}", config.negative_cache_ttl_ms,
+                config.max_consecutive_failures);
 
     if (!factories.make_transport || !factories.make_frame_host) {
         return make_error(ErrorCode::InvalidArgument, "RuntimeFactories must provide transport and frame host factories");
     }
 
     memory = std::make_unique<memory::LocalMemoryAccessor>();
+    memory->set_negative_cache_ttl_ms(config.negative_cache_ttl_ms);
     watcher = std::make_unique<memory::MemoryWatcher>(*memory);
     hooks = std::make_unique<hook::HookManager>(logger);
 
@@ -408,7 +422,8 @@ Result<void> RuntimeContext::Impl::build() {
 
     // --- adapters (before the frame hook: no game-thread concurrency yet) --
     adapter_ctx = std::make_unique<script::AdapterContext>(
-        script::AdapterContext{*memory, *hooks, *bus, watcher.get(), &logger});
+        script::AdapterContext{*memory, *hooks, *bus, watcher.get(), &logger, config.negative_cache_ttl_ms,
+                               config.max_consecutive_failures});
     if (!config.plugin_dll.empty()) {
         plugins = std::make_unique<script::HotReloadPluginLoader>(*adapter_ctx);
         if (auto r = plugins->load(config.plugin_dll); !r) {

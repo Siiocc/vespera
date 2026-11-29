@@ -160,6 +160,9 @@ TEST_CASE("INI config parses every key, comments, quoting and relative paths", "
         "log_file = logs\\rt_{pid}.log\n"
         "enable_hotkey = off\n"
         "future_option = 1\n"
+        "[memory]\n"
+        "negative_cache_ttl_ms = 0\n"
+        "max_consecutive_failures = 7\n"
         "[experimental]\n"
         "anything = goes\n";
     const fs::path base = fs::path("C:\\cfgdir");
@@ -182,6 +185,8 @@ TEST_CASE("INI config parses every key, comments, quoting and relative paths", "
     CHECK(cfg->log_file ==
           fs::path("C:\\cfgdir\\logs\\rt_" + std::to_string(::GetCurrentProcessId()) + ".log"));
     CHECK_FALSE(cfg->enable_hotkey);
+    CHECK(cfg->negative_cache_ttl_ms == 0);
+    CHECK(cfg->max_consecutive_failures == 7);
     REQUIRE(cfg->warnings.size() == 2);
     CHECK(contains(cfg->warnings[0], "future_option"));
     CHECK(contains(cfg->warnings[1], "[experimental]"));
@@ -198,6 +203,8 @@ TEST_CASE("INI config defaults and dx11 mode", "[runtime][config]") {
     CHECK(cfg->transition_timeout_ms == 5000);
     CHECK(cfg->hook_mode == HookMode::Dx11);
     CHECK(cfg->enable_hotkey);
+    CHECK(cfg->negative_cache_ttl_ms == 100);
+    CHECK(cfg->max_consecutive_failures == 3);
     CHECK(cfg->plugin_dll.empty());
     CHECK(cfg->lua_script.empty());
     CHECK(cfg->warnings.empty());
@@ -675,7 +682,15 @@ TEST_CASE("ue5_probe.dll profiles the process, scans, ablates the read cache and
     for (const char* row : {"process,vad_region_count", "process,committed_mib", "process,image_mib", "scan,x64_prologue,scalar",
                             "scan,x64_prologue,sse2", "scan,x64_prologue,avx2", "read_cache,uncached_virtualquery",
                             "read_cache,speedup_p50", "frame,native_device_pct,,,,,,,,,,,100.000", "frame,probe_16_reads",
-                            "frame,measurements,,,,,,,,,,,1,complete"}) {
+                            "frame,measurements,,,,,,,,,,,1,complete",
+                            // module provenance (M7): dxgi from System32, no dinput8 loader in the test process
+                            "process,module_dxgi,,,,,,,,,,,1,loaded,system=1 third_party=0 path=",
+                            "process,module_d3d11,,,,,,,,,,,1,loaded,system=1 third_party=0",
+                            "process,module_dinput8,,,,,,,,,,,0,loaded,system=0 third_party=0 path=-",
+                            // negative cache + circuit breaker (M7 follow-up): defaults, nothing retired
+                            "config,negative_cache_ttl_ms,,,,,,,,,,,100,ms", "config,max_consecutive_failures,,,,,,,,,,,3,",
+                            "frame,cache_hit_valid,", "frame,cache_hit_negative,", "frame,cache_miss_vq,",
+                            "frame,retired_addrs,,,,,,,,,,,0,addresses,active=8/8 max_consecutive_failures=3 retired=-"}) {
         INFO(row);
         CHECK(contains(out, row));
     }

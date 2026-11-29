@@ -12,7 +12,7 @@
 
 ## 2. Empirical Motivation: Retrospective Audit of `silver-pines-coop` (Unity 6000.3 IL2CPP)
 
-Measured directly on `D:\Documents\NC\silver-pines-coop\src` (v0.7.0, 22 C# files, non-blank/non-comment LoC):
+Measured directly on `silver-pines-coop/src` (v0.7.0, 22 C# files, non-blank/non-comment LoC):
 
 | Subsystem Category | Files | LoC | Share | Reusable Across Engines? |
 | :--- | :--- | ---: | ---: | :--- |
@@ -59,7 +59,7 @@ In contrast, Vespera's reusable engine (`vespera_core` + backends + runtime DLL 
    - `examples/memory_hook_bench/CMakeLists.txt`、`main.cpp`（支持 `--csv out/bench_m5`，导出 `memory_hook_bench.csv`：AVX2 vs SSE2 vs Scalar IDA 掩码扫描吞吐 GiB/s，涵盖 16 MiB / 64 MiB 缓冲区与短/长特征码；以及 4 级 `PointerChain::resolve()` 与 `MemoryWatcher::poll()` 单次纳秒级分位数）。
 3. **真实 3D 引擎闭环联机适配 (`plugins/godot4_coop/` & `tests/godot4_e2e_bench.ps1`)**:
    - `plugins/godot4_coop/godot4_coop.lua`（直接使用 Paper 1 `mem-pointer-lab` 恢复的 `Godot_v4.3-stable_win64.exe` 5 级指针链 `0x7E38260 -> [0x3F0, 0x98, 0x58, 0x10, 0x424 / 0x454]`，同步两个未修改 Godot 4.3 进程中的 3D `Player` 坐标）。
-   - `tests/godot4_e2e_bench.ps1`（自动调用 `D:\Documents\NC\mem-pointer-lab\real_engine_test\godot4\Godot_v4.3-stable_win64.exe` + `godot_project` 运行 3 组实测并导出 `out/bench_m5/godot4_e2e_eval.csv` 与 `out/bench_m5/godot4_clean_unload.csv`：
+   - `tests/godot4_e2e_bench.ps1`（自动调用 `../mem-pointer-lab/real_engine_test/godot4/Godot_v4.3-stable_win64.exe` + `godot_project` 运行 3 组实测并导出 `out/bench_m5/godot4_e2e_eval.csv` 与 `out/bench_m5/godot4_clean_unload.csv`：
      1. 无注入 vs 注入 Vespera+Lua 的真实 OpenGL 3.3 帧耗时与回调开销；
      2. 双开未修改 Godot 4.3 进程实时 3D 坐标同步验证（Host 通过 `--cmd` 连续移动 `player.position.x`，校验 Client 进程内存中 `Node3D::Transform3D` 精准同步至目标坐标）；
      3. 在持续渲染的真实 Godot 4.3 进程上连续 20 轮“注入 → `wglSwapBuffers` 运行 → Clean Unload → 验证模块消失且 Godot 继续渲染不崩溃”压测）。

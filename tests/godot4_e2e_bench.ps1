@@ -19,8 +19,9 @@
     a fallback). Exit code 0 only when every check passes.
 #>
 param(
-    [string]$GodotExe = 'D:\Documents\NC\mem-pointer-lab\real_engine_test\godot4\Godot_v4.3-stable_win64.exe',
-    [string]$ProjectDir = 'D:\Documents\NC\mem-pointer-lab\real_engine_test\godot_project',
+    # Defaults expect a sibling checkout of mem-pointer-lab next to this repository.
+    [string]$GodotExe = (Join-Path $PSScriptRoot '..\..\mem-pointer-lab\real_engine_test\godot4\Godot_v4.3-stable_win64.exe'),
+    [string]$ProjectDir = (Join-Path $PSScriptRoot '..\..\mem-pointer-lab\real_engine_test\godot_project'),
     [int]$Cycles = 20,
     [ValidateSet('Release', 'Debug')][string]$Config = 'Release',
     [string]$BuildDir = ''

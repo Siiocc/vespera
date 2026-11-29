@@ -1,10 +1,10 @@
-# Build directories
+# Build directories (all benchmark scripts also write their raw output under out/)
 out/
 build/
 cmake-build-*/
 CMakeUserPresets.json
 
-# Visual Studio / MSVC
+# Visual Studio / MSVC build products
 .vs/
 *.user
 *.suo
@@ -15,11 +15,35 @@ CMakeUserPresets.json
 *.obj
 *.idb
 *.tlog
+*.exp
+*.lib
+*.exe
+*.dll
 
-# Logs & Runtime artifacts
+# Logs & runtime artifacts
 *.log
+logs/
 steam_appid.txt
 vespera_shadow/
+# Generated runtime configs (bench scripts write vespera.ini next to the staged runtime)
+*.ini
+*.ini.bak
+# Per-pid probe CSVs written next to a staged runtime; curated CSVs live in results/
+ue5_probe_*.csv
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# LaTeX intermediates
+*.aux
+*.bbl
+*.blg
+*.out
+*.synctex.gz
+*.fdb_latexmk
+*.fls
 
 # IDE & OS
 .vscode/

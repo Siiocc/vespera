@@ -13,6 +13,8 @@
 #endif
 #include <windows.h>
 
+#include <intrin.h>
+
 #include <catch2/catch_test_macros.hpp>
 
 #include "vespera/core/log.hpp"
@@ -20,6 +22,7 @@
 #include "vespera/core/spsc_queue.hpp"
 #include "vespera/memory/accessor.hpp"
 #include "vespera/memory/pointer_chain.hpp"
+#include "vespera/memory/probe_set.hpp"
 #include "vespera/memory/scanner.hpp"
 #include "vespera/memory/watcher.hpp"
 
@@ -31,6 +34,7 @@
 #include <stdexcept>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1359,4 +1363,212 @@ TEST_CASE("Auto backend actually runs the AVX2 kernel on AVX2 CPUs", "[memory][s
     REQUIRE(PatternScanner::resolve_backend(ScanBackend::Auto) == ScanBackend::Avx2);
     REQUIRE(PatternScanner::resolve_backend(ScanBackend::Avx2) == ScanBackend::Avx2);
     REQUIRE(PatternScanner::resolve_backend(ScanBackend::Sse2) == ScanBackend::Sse2);
+}
+
+// ---- M7: negative cache + probe circuit breaker -----------------------------
+namespace {
+
+double tsc_ns_per_tick() {
+    LARGE_INTEGER f{}, q0{}, q1{};
+    ::QueryPerformanceFrequency(&f);
+    ::QueryPerformanceCounter(&q0);
+    const uint64_t t0 = __rdtsc();
+    ::Sleep(20);
+    ::QueryPerformanceCounter(&q1);
+    const uint64_t t1 = __rdtsc();
+    const double ns = static_cast<double>(q1.QuadPart - q0.QuadPart) * 1e9 / static_cast<double>(f.QuadPart);
+    return t1 > t0 ? ns / static_cast<double>(t1 - t0) : 1.0;
+}
+
+double quantile(std::vector<double> v, double q) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    return v[static_cast<std::size_t>(q * static_cast<double>(v.size() - 1))];
+}
+
+// A 64 KiB block read 300 times, decommitted (VirtualFree MEM_DECOMMIT: the
+// range stays reserved so nothing else can be mapped there), then read 800 more
+// times. Returns the counters observed after the free and the failed-read latency.
+struct FreedBlockRun {
+    uint64_t failures{0};
+    uint64_t miss_vq{0};
+    uint64_t hit_negative{0};
+    double fail_p50_ns{0.0};
+    double fail_p99_ns{0.0};
+    double elapsed_ms{0.0};
+};
+
+FreedBlockRun run_freed_block(uint32_t ttl_ms, double ns_per_tick) {
+    constexpr std::size_t kBytes = 64 * 1024;
+    LocalMemoryAccessor acc;
+    acc.set_negative_cache_ttl_ms(ttl_ms);
+    void* p = ::VirtualAlloc(nullptr, kBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    REQUIRE(p != nullptr);
+    const auto a = reinterpret_cast<Address>(p);
+    for (int i = 0; i < 300; ++i) REQUIRE(acc.read<uint64_t>(a + static_cast<Address>(i % 8) * 8).has_value());
+    REQUIRE(::VirtualFree(p, kBytes, MEM_DECOMMIT));
+    const uint64_t vq0 = acc.read_cache_misses();
+    const uint64_t neg0 = acc.read_cache_negative_hits();
+    FreedBlockRun run;
+    std::vector<double> lat;
+    lat.reserve(800);
+    const ULONGLONG t_begin = ::GetTickCount64();
+    for (int i = 0; i < 800; ++i) {
+        const uint64_t t0 = __rdtsc();
+        auto v = acc.read<uint64_t>(a + static_cast<Address>(i % 8) * 8);
+        const uint64_t t1 = __rdtsc();
+        if (!v) {
+            ++run.failures;
+            lat.push_back(static_cast<double>(t1 - t0) * ns_per_tick);
+        }
+    }
+    run.elapsed_ms = static_cast<double>(::GetTickCount64() - t_begin);
+    run.miss_vq = acc.read_cache_misses() - vq0;
+    run.hit_negative = acc.read_cache_negative_hits() - neg0;
+    run.fail_p50_ns = quantile(lat, 0.50);
+    run.fail_p99_ns = quantile(lat, 0.99);
+    ::VirtualFree(p, 0, MEM_RELEASE);
+    return run;
+}
+
+} // namespace
+
+TEST_CASE("Negative cache: a freed heap block stops paying VirtualQuery per read", "[memory][accessor][cache][negative]") {
+    const double ns_per_tick = tsc_ns_per_tick();
+    const FreedBlockRun off = run_freed_block(0, ns_per_tick);
+    const FreedBlockRun on = run_freed_block(LocalMemoryAccessor::kDefaultNegativeCacheTtlMs, ns_per_tick);
+    std::printf("[negative-cache ablation] 300 ok reads, free, 800 reads\n"
+                "  ttl=0   : failures=%llu miss_vq=%llu hit_negative=%llu fail p50=%.1f ns p99=%.1f ns (%.0f ms)\n"
+                "  ttl=100 : failures=%llu miss_vq=%llu hit_negative=%llu fail p50=%.1f ns p99=%.1f ns (%.0f ms)\n",
+                static_cast<unsigned long long>(off.failures), static_cast<unsigned long long>(off.miss_vq),
+                static_cast<unsigned long long>(off.hit_negative), off.fail_p50_ns, off.fail_p99_ns, off.elapsed_ms,
+                static_cast<unsigned long long>(on.failures), static_cast<unsigned long long>(on.miss_vq),
+                static_cast<unsigned long long>(on.hit_negative), on.fail_p50_ns, on.fail_p99_ns, on.elapsed_ms);
+
+    // Every read after the free fails safely in both modes (the first one via
+    // the stale Valid span + SEH, the rest via VirtualQuery or the Invalid span).
+    REQUIRE(off.failures == 800);
+    REQUIRE(on.failures == 800);
+    // TTL 0 = old baseline: every later failure is a VirtualQuery.
+    CHECK(off.miss_vq == 799);
+    CHECK(off.hit_negative == 0);
+    // TTL 100 ms: one VirtualQuery per expired TTL window.
+    const auto windows = static_cast<uint64_t>(on.elapsed_ms / LocalMemoryAccessor::kDefaultNegativeCacheTtlMs) + 1;
+    CHECK(on.miss_vq >= 1);
+    CHECK(on.miss_vq <= windows + 1);
+    CHECK(on.miss_vq + on.hit_negative == 799);
+    CHECK(on.fail_p50_ns <= off.fail_p50_ns);
+}
+
+TEST_CASE("Negative cache expires, re-validates and never hides a remapped page for longer than the TTL",
+          "[memory][accessor][cache][negative]") {
+    const std::size_t pg = page_size();
+    LocalMemoryAccessor acc;
+    acc.set_negative_cache_ttl_ms(60);
+    void* p = ::VirtualAlloc(nullptr, pg, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    REQUIRE(p != nullptr);
+    const auto a = reinterpret_cast<Address>(p);
+    REQUIRE(acc.read<int>(a).has_value());
+    REQUIRE(::VirtualFree(p, pg, MEM_DECOMMIT)); // -> MEM_RESERVE
+    REQUIRE(acc.read<int>(a).code() == ErrorCode::AccessDenied); // stale Valid span, SEH
+    REQUIRE(acc.read<int>(a).code() == ErrorCode::AccessDenied); // VirtualQuery: MEM_RESERVE -> Invalid slot
+    const uint64_t vq = acc.read_cache_misses();
+    REQUIRE(acc.read<int>(a).code() == ErrorCode::AccessDenied); // negative hit
+    CHECK(acc.read_cache_misses() == vq);
+    CHECK(acc.read_cache_negative_hits() >= 1);
+
+    REQUIRE(::VirtualAlloc(p, pg, MEM_COMMIT, PAGE_READWRITE) == p); // recommitted inside the TTL
+    *static_cast<int*>(p) = 42;
+    ::Sleep(100); // > TTL
+    REQUIRE(acc.read<int>(a).value() == 42); // expired -> VirtualQuery -> Valid again
+    CHECK(acc.read_cache_misses() == vq + 1);
+
+    SECTION("PAGE_NOACCESS and PAGE_GUARD are negative-cached without touching the page") {
+        DWORD old = 0;
+        REQUIRE(::VirtualProtect(p, pg, PAGE_READWRITE | PAGE_GUARD, &old));
+        acc.clear_read_cache();
+        REQUIRE(acc.read<int>(a).code() == ErrorCode::AccessDenied); // VirtualQuery refusal
+        REQUIRE(acc.read<int>(a).code() == ErrorCode::AccessDenied); // negative hit
+        MEMORY_BASIC_INFORMATION mbi{};
+        REQUIRE(::VirtualQuery(p, &mbi, sizeof(mbi)) != 0);
+        CHECK((mbi.Protect & PAGE_GUARD) != 0); // guard never consumed
+        REQUIRE(::VirtualProtect(p, pg, PAGE_NOACCESS, &old));
+        acc.clear_read_cache();
+        REQUIRE(acc.read<int>(a).code() == ErrorCode::AccessDenied);
+        const uint64_t neg = acc.read_cache_negative_hits();
+        REQUIRE(acc.read<int>(a).code() == ErrorCode::AccessDenied);
+        CHECK(acc.read_cache_negative_hits() == neg + 1);
+    }
+    SECTION("TTL 0 disables it") {
+        acc.set_negative_cache_ttl_ms(0);
+        DWORD old = 0;
+        REQUIRE(::VirtualProtect(p, pg, PAGE_NOACCESS, &old));
+        acc.clear_read_cache();
+        const uint64_t neg = acc.read_cache_negative_hits();
+        for (int i = 0; i < 5; ++i) REQUIRE(acc.read<int>(a).code() == ErrorCode::AccessDenied);
+        CHECK(acc.read_cache_negative_hits() == neg);
+    }
+    ::VirtualFree(p, 0, MEM_RELEASE);
+}
+
+TEST_CASE("AddressProbeSet circuit breaker retires a freed heap address after N consecutive failures",
+          "[memory][probe_set][negative]") {
+    constexpr std::size_t kBlocks = 8, kReads = 16, kDead = 3;
+    std::vector<std::unique_ptr<VirtualBlock>> blocks;
+    std::vector<Address> addrs;
+    for (std::size_t i = 0; i < kBlocks; ++i) {
+        blocks.push_back(std::make_unique<VirtualBlock>(64 * 1024, PAGE_READWRITE));
+        *reinterpret_cast<uint64_t*>(blocks.back()->base) = i + 1;
+        addrs.push_back(blocks.back()->addr());
+    }
+    auto run = [&](uint32_t max_failures, uint32_t ttl_ms, LocalMemoryAccessor& acc) {
+        acc.set_negative_cache_ttl_ms(ttl_ms);
+        AddressProbeSet set(addrs, max_failures);
+        for (int r = 0; r < 300; ++r) REQUIRE(set.read_round(acc, kReads).failures == 0);
+        REQUIRE(::VirtualFree(blocks[kDead]->base, 64 * 1024, MEM_DECOMMIT));
+        uint64_t failures = 0, reads = 0;
+        for (int r = 0; r < 800; ++r) {
+            const auto round = set.read_round(acc, kReads);
+            failures += round.failures;
+            reads += round.reads;
+        }
+        REQUIRE(::VirtualAlloc(blocks[kDead]->base, 64 * 1024, MEM_COMMIT, PAGE_READWRITE) == blocks[kDead]->base);
+        CHECK(failures == set.total_failures());
+        CHECK(reads == 800 * kReads); // the breaker keeps 16 reads per round over the live addresses
+        return set;
+    };
+    SECTION("max_consecutive_failures = 3: at most 3 failed reads, then retired") {
+        LocalMemoryAccessor acc;
+        const AddressProbeSet set = run(3, 100, acc);
+        std::printf("[breaker max=3 ttl=100] failures=%llu retired=%zu active=%zu/%zu miss_vq=%llu hit_negative=%llu\n",
+                    static_cast<unsigned long long>(set.total_failures()), set.retired_count(), set.active_count(),
+                    set.size(), static_cast<unsigned long long>(acc.read_cache_misses()),
+                    static_cast<unsigned long long>(acc.read_cache_negative_hits()));
+        CHECK(set.total_failures() == 3);
+        CHECK(set.retired_count() == 1);
+        CHECK(set.active_count() == kBlocks - 1);
+        CHECK(set.retired(kDead));
+    }
+    SECTION("max_consecutive_failures = 0: never retires; the negative cache absorbs the misses") {
+        LocalMemoryAccessor acc;
+        const AddressProbeSet set = run(0, 100, acc);
+        std::printf("[breaker off ttl=100] failures=%llu retired=%zu miss_vq=%llu hit_negative=%llu\n",
+                    static_cast<unsigned long long>(set.total_failures()), set.retired_count(),
+                    static_cast<unsigned long long>(acc.read_cache_misses()),
+                    static_cast<unsigned long long>(acc.read_cache_negative_hits()));
+        CHECK(set.total_failures() == 800 * kReads / kBlocks);
+        CHECK(set.retired_count() == 0);
+        CHECK(acc.read_cache_negative_hits() >= set.total_failures() / 2);
+    }
+    SECTION("both off reproduces the DMC5 Phase 1 baseline (one VirtualQuery per failed read)") {
+        LocalMemoryAccessor acc;
+        const AddressProbeSet set = run(0, 0, acc);
+        std::printf("[breaker off ttl=0] failures=%llu miss_vq=%llu hit_negative=%llu\n",
+                    static_cast<unsigned long long>(set.total_failures()),
+                    static_cast<unsigned long long>(acc.read_cache_misses()),
+                    static_cast<unsigned long long>(acc.read_cache_negative_hits()));
+        CHECK(set.total_failures() == 800 * kReads / kBlocks);
+        CHECK(acc.read_cache_negative_hits() == 0);
+        CHECK(acc.read_cache_misses() >= set.total_failures() - 1);
+    }
 }
