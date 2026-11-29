@@ -62,6 +62,21 @@
 - **分层解耦**：消除了 1,137 LoC 的单体 `SteamNetManager` 和 100 LoC 的 `LocalLink`，拆分为 **793 LoC 纯 .NET、零 Unity 依赖的 `Net/Core`**（`ITransport`、无锁 `SpscQueue`、双模式 `NetBridge`、`CoopSession`）、三种可插拔传输层（`SteamLobbyTransport`、`LocalUdpTransport`、`LoopbackTransport`）以及仅 **63 LoC** 的薄层 `CoopHost` MonoBehaviour。
 - **实测与兼容性验证**：与 v0.7.0 保持 **100% 字节级 Protocol 6 协议兼容**，解锁 **48 / 48 项离线 .NET 单元测试**（此前必须启动 Unity 才能测），通过 **131 / 131** 项 `GameAssembly.dll` IL2CPP 元数据兼容性检查，并在 Steam 版本 `26489514` 上通过**实机双开联机验证**（后台线程 UDP 桥接、房间同步、双向传送、81,573 字符完整存档跨场景重载与干净断开，零错误）。
 
+### 外部竞品同条件对比：Vespera vs. Frida 16.7.19
+
+在同一 60 Hz 宿主目标（`dummy_game_tick`）上进行的同条件对比（3 轮中位数，见 [`results/frida_vs_vespera_frame.csv`](results/frida_vs_vespera_frame.csv) 与 [`results/frida_vs_vespera_lifecycle.csv`](results/frida_vs_vespera_lifecycle.csv)）：
+
+| 观测模式（`dummy_game_tick`, 60 Hz） | p50 (µs) | p95 (µs) | p99 (µs) | 平均 (µs) | 相对 Vespera C++ |
+|---|---:|---:|---:|---:|---:|
+| 未注入基线 | 1.2 | 2.8 | 4.1 | 1.54 | — |
+| **Vespera C++**（安全读 + 状态同步） | **13.8** | **31.5** | **56.6** | **16.24** | **1.0×** |
+| **Vespera Lua 5.4**（安全读 + 状态同步） | **24.7** | **54.2** | **79.6** | **27.68** | 1.8× |
+| Frida 16.7.19（`noop` 空钩子） | 17.0 | 35.9 | 72.0 | 20.32 | 1.2× 慢 |
+| Frida 16.7.19（`read16` 无保护原始 16 读） | 46.8 | 90.6 | 134.7 | 52.62 | **3.4× 慢** |
+| Frida 16.7.19（`saferead16` 区域校验 16 读） | **1,422.7** | 1,831.0 | 2,125.8 | 1,473.22 | **103.1× 慢** |
+
+在 20 轮连续附着/卸载压测中，两者均达到 20 / 20 进程存活且模块彻底卸载；Frida 脱离耗时更短（1.7 ms vs. Vespera 227.4 ms，后者包含 50 ms 静默宽限期与网络线程排空），而 Vespera 在高频渲染帧热路径上实现了 **3.4×–103×** 的持续加速。
+
 ## 架构
 
 | 模块 | 内容 |

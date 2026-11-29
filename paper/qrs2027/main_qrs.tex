@@ -33,7 +33,7 @@
 \maketitle
 
 \begin{abstract}
-Observing, diagnosing, and synchronizing runtime state inside unmodified, stripped 3D game engines without source code or debug symbols exposes severe systems-reliability pathologies that rarely surface in synthetic prototypes: kernel Virtual Address Descriptor (VAD) traversal amplification in multi-gigabyte heaps, cache penetration when engines dynamically reclaim sampled heap blocks, game-thread coupling to UDP congestion control, and use-after-free crashes during mid-session DLL unloading. We present Vespera, a Windows x64 C++20 runtime instrumentation and state-synchronization architecture designed around explicit fail-closed safety invariants. Building on our offline pointer-recovery framework (mem-pointer-lab), Vespera contributes: (1) a 16-slot VAD-region safe-read cache with SEH PAGE\_GUARD re-arming, short-TTL negative caching, and a probe circuit breaker that resolves 22x--4,715x kernel VAD scaling and ~800x post-free VirtualQuery penetration; (2) a lock-free SPSC NetBridge and epoch-fenced SceneTransitionBarrier that eliminate 6.2 percent spurious frame-coupled UDP drops and achieve 0 deadlocks across 300 fault-injected trials; (3) a 7-step quiescent Clean Unload protocol paired with fail-closed refusal-stop semantics; and (4) dual hot-reloadable C++ DLL and Lua adapters. Across 90 automated unit/integration tests, fully reproducible synthetic and open-source Godot 4.3-stable (300 FPS, 0.0000 sync error, 20/20 Clean Unloads) baselines, two commercial DirectX 12 titles---Unreal Engine 5 (Jusant, 8.1 GiB, 427x VAD-cache speedup, 15/15 Clean Unloads) and Capcom RE Engine (Devil May Cry 5, 10.4 GiB, REFramework co-resident, 53/53 Clean Unloads)---and a live-verified Unity 6 IL2CPP cooperative-mod refactoring (Silver Pines Coop v1.0.0, 48/48 offline tests), Vespera achieves 138/138 crash-free live inject/unload cycles and sub-0.3 percent frame-time overhead.
+Observing, diagnosing, and synchronizing runtime state inside unmodified, stripped 3D game engines without source code or debug symbols exposes severe systems-reliability pathologies that rarely surface in synthetic prototypes: kernel Virtual Address Descriptor (VAD) traversal amplification in multi-gigabyte heaps, cache penetration when engines dynamically reclaim sampled heap blocks, game-thread coupling to UDP congestion control, and use-after-free crashes during mid-session DLL unloading. We present Vespera, a Windows x64 C++20 runtime instrumentation and state-synchronization architecture designed around explicit fail-closed safety invariants. Building on our offline pointer-recovery framework (mem-pointer-lab), Vespera contributes: (1) a 16-slot VAD-region safe-read cache with SEH PAGE\_GUARD re-arming, short-TTL negative caching, and a probe circuit breaker that resolves 22x--4,715x kernel VAD scaling and ~800x post-free VirtualQuery penetration; (2) a lock-free SPSC NetBridge and epoch-fenced SceneTransitionBarrier that eliminate 6.2 percent spurious frame-coupled UDP drops and achieve 0 deadlocks across 300 fault-injected trials; (3) a 7-step quiescent Clean Unload protocol paired with fail-closed refusal-stop semantics; and (4) dual hot-reloadable C++ DLL and Lua adapters. Across 90 automated unit/integration tests, a head-to-head baseline comparison against Frida 16.7.19 on identical 60 Hz tick hooks (3.4x faster than raw 16-read JS and 103x faster than range-validated safe reads), fully reproducible synthetic and open-source Godot 4.3-stable (300 FPS, 0.0000 sync error, 20/20 Clean Unloads) baselines, two commercial DirectX 12 titles---Unreal Engine 5 (Jusant, 8.1 GiB, 427x VAD-cache speedup, 15/15 Clean Unloads) and Capcom RE Engine (Devil May Cry 5, 10.4 GiB, REFramework co-resident, 53/53 Clean Unloads)---and a live-verified Unity 6 IL2CPP cooperative-mod refactoring (Silver Pines Coop v1.0.0, 48/48 offline tests), Vespera achieves 138/138 crash-free live inject/unload cycles and sub-0.3 percent frame-time overhead.
 \end{abstract}
 \IEEEoverridecommandlockouts
 \vspace{1.5ex}
@@ -286,6 +286,28 @@ Adapter / System & LoC & Tick p50 ($\mu$s) & Tick p99 ($\mu$s) & Reload p50 (ms)
 
 Table~\ref{tab:adapter} and Figure~\ref{fig5:e2e} (\texttt{e2e\_frame\_overhead.csv}, \texttt{script\_overhead.csv}, \texttt{clean\_unload\_stress.csv}) compare Vespera adapters against our prior monolithic \texttt{Silver Pines Coop} v0.7.0 mod (5,603\,LoC total, 2,296\,LoC non-game infrastructure). Vespera collapses per-game native/script adapter code to 68--120\,LoC. In isolated reload benchmarks, Lua scripts hot-reload in 0.081\,ms p50 (19.5$\times$ faster than C++ shadow-copied DLLs at 1.575\,ms). Across 50 alternating C++/Lua inject/unload cycles on a live 60\,Hz target, Vespera achieves \textbf{50/50} clean unloads ($\sim$100\,ms) and \textbf{100\%} target survival.
 
+\begin{table}[t]
+\centering
+\caption{Head-to-Head Baseline: Vespera vs.\ Frida 16.7.19 (\texttt{dummy\_game\_tick}, 60\,Hz, Median of 3 Runs)}
+\label{tab:frida}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Instrumentation Mode & p50 ($\mu$s) & p95 ($\mu$s) & p99 ($\mu$s) & Mean ($\mu$s) \\
+\midrule
+Uninjected baseline & 1.2 & 2.8 & 4.1 & 1.54 \\
+\textbf{Vespera C++} (safe reads + sync) & \textbf{13.8} & \textbf{31.5} & \textbf{56.6} & \textbf{16.24} \\
+\textbf{Vespera Lua~5.4} (safe reads + sync) & \textbf{24.7} & \textbf{54.2} & \textbf{79.6} & \textbf{27.68} \\
+Frida 16.7.19 (\texttt{noop} empty hook) & 17.0 & 35.9 & 72.0 & 20.32 \\
+Frida 16.7.19 (\texttt{read16} unchecked) & 46.8 & 90.6 & 134.7 & 52.62 \\
+Frida 16.7.19 (\texttt{saferead16} range-checked) & 1,422.7 & 1,831.0 & 2,125.8 & 1,473.22 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\textbf{Head-to-Head Comparison with Frida 16.7.19:} To establish an external DBI baseline on identical hooks, we attached Frida~16.7.19 (\texttt{Interceptor.attach}) to the exact same \texttt{dummy\_game\_tick} export across 3 independent 60\,Hz runs (\texttt{frida\_vs\_vespera\_frame.csv}, Table~\ref{tab:frida}). Vespera's full C++ pipeline (13.8\,$\mu$s p50) outperforms even Frida's empty \texttt{noop} hook (17.0\,$\mu$s), is \textbf{3.4$\times$ faster} than Frida's unchecked 16-read JS probe (46.8\,$\mu$s; Lua is 1.9$\times$ faster), and is \textbf{103.1$\times$ faster} than Frida with per-read range protection validation (\texttt{Process.findRangeByAddress}, 1,422.7\,$\mu$s p50---42.7\% of a 300\,FPS frame). In a 20-cycle attach/detach stress test (\texttt{frida\_vs\_vespera\_lifecycle.csv}), both achieved 20/20 target survival and 20/20 full module removal; Frida detached faster (1.7\,ms vs.\ Vespera's 227.4\,ms, which includes its 50\,ms quiescent grace period and network-thread join), highlighting a clear trade-off between interactive ad-hoc probing (Frida) and sustained low-jitter frame-loop instrumentation (Vespera).
+
 \subsection{Live Godot 4.3-stable Validation \& VAD Cache Ablation}
 \begin{figure}[t]
     \centering
@@ -352,7 +374,7 @@ To validate architectural transferability beyond native C++ injection, we refact
 
 \textbf{Internal \& Construct Validity:} On \emph{Devil May Cry~5}, Vespera's per-frame callback was 1.3--2$\times$ higher than on \emph{Jusant}; isolating the contribution of co-resident REFramework would require modifying the game directory, which we intentionally avoided under our non-destructive invariant. Because retail heap reclamation is stochastic, negative-cache and circuit-breaker gains are quantified via controlled \texttt{VirtualFree} fault injection alongside 60\,s live-combat steady-state verification. Moreover, while Godot~4.3 validates cross-process 3D transform synchronization and \emph{Silver Pines Coop} v1.0.0 validates full cooperative gameplay on Unity~6, commercial DX12 runs (\emph{Jusant}, \emph{DMC5}) intentionally remain read-only diagnostics rather than full multiplayer conversions.
 
-\textbf{External Validity \& Baselines:} All measurements were collected on a single Windows~11 x64 desktop platform; multi-hardware generalization and direct head-to-head microbenchmarks against DBI toolkits such as Frida on identical render-loop hooks remain important next steps.
+\textbf{External Validity:} All measurements were collected on a single Windows~11 x64 desktop platform; multi-hardware replication across distinct CPUs, GPU drivers, and Windows builds remains important future work.
 
 % =============================================================================
 \section{Related Work}

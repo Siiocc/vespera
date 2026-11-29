@@ -62,6 +62,21 @@ Beyond native C++ injection, Vespera's layer boundaries were validated on a comm
 - **Layer decomposition**: Replaced the 1,137-LoC monolithic `SteamNetManager` and 100-LoC `LocalLink` with a **793-LoC pure .NET, Unity-free `Net/Core`** (`ITransport`, lock-free `SpscQueue`, dual-mode `NetBridge`, `CoopSession`), three pluggable transports (`SteamLobbyTransport`, `LocalUdpTransport`, `LoopbackTransport`), and a **63-LoC** `CoopHost` MonoBehaviour.
 - **Verification**: Preserved **100% byte-identical Protocol 6 wire compatibility** with v0.7.0, unlocked **48 / 48 offline .NET unit tests** (previously 0 without launching Unity), passed **131 / 131** IL2CPP metadata compatibility checks against `GameAssembly.dll`, and passed **live dual-instance verification** (Steam build `26489514`) with zero errors (UDP bridging, room sync, bidirectional teleportation, 81,573-character full save transfer with level reload, and clean disconnect).
 
+### Head-to-Head Baseline: Vespera vs. Frida 16.7.19
+
+Measured on identical 60 Hz `dummy_game_tick` hooks (median of 3 runs, [`results/frida_vs_vespera_frame.csv`](results/frida_vs_vespera_frame.csv) & [`results/frida_vs_vespera_lifecycle.csv`](results/frida_vs_vespera_lifecycle.csv)):
+
+| Mode (`dummy_game_tick`, 60 Hz) | p50 (µs) | p95 (µs) | p99 (µs) | Mean (µs) | vs. Vespera C++ |
+|---|---:|---:|---:|---:|---:|
+| Uninjected baseline | 1.2 | 2.8 | 4.1 | 1.54 | — |
+| **Vespera C++** (safe reads + sync) | **13.8** | **31.5** | **56.6** | **16.24** | **1.0×** |
+| **Vespera Lua 5.4** (safe reads + sync) | **24.7** | **54.2** | **79.6** | **27.68** | 1.8× |
+| Frida 16.7.19 (`noop` empty hook) | 17.0 | 35.9 | 72.0 | 20.32 | 1.2× slower |
+| Frida 16.7.19 (`read16` unchecked) | 46.8 | 90.6 | 134.7 | 52.62 | **3.4× slower** |
+| Frida 16.7.19 (`saferead16` range-checked) | **1,422.7** | 1,831.0 | 2,125.8 | 1,473.22 | **103.1× slower** |
+
+In 20-cycle attach/detach stress, both achieved 20 / 20 target survival and 20 / 20 full module removal; Frida detaches faster (1.7 ms vs. Vespera's 227.4 ms including the 50 ms quiescent grace window and network-thread join), whereas Vespera delivers **3.4×–103× lower per-frame hot-path latency**.
+
 ## Architecture
 
 | Module | Contents |
