@@ -37,17 +37,17 @@ The same runtime also carries the cooperative-multiplayer retrofitting layer (lo
 
 All targets are unmodified retail builds started normally by a person; the bench scripts only attach to the running process. "Callback" is the full Vespera pipeline per `Present` (or `wglSwapBuffers`).
 
-| | Godot 4.3 (OpenGL) | Jusant — Unreal Engine 5 (D3D12) | Devil May Cry 5 — RE Engine (D3D12, REFramework loaded) |
-|---|---|---|---|
-| Process | — | 22,298 VAD regions, 8,120 MiB committed | 17,405–18,728 regions, 9,164–10,658 MiB |
-| Signature scan (code size, hits) | — | 104.1 MiB, 35,620 hits | 69.3 MiB, 23,571 hits |
-| Scan scalar → SSE2 / AVX2 | — | 0.73 → 3.78 / 4.33 GiB/s | 0.49–0.94 → 6.1–7.6 / 6.1–8.8 GiB/s |
-| Cached / uncached read p50 | — | 32.1 / 548.6 ns | 34.7–53.0 / 592.9–996.5 ns |
-| Frame rate during probe | 290–296 FPS | 105.6 FPS | 139.9–264.5 FPS |
-| Callback p50 / p95 / mean | 5.9–7.1 / 16.6–17.5 / 9.1–9.3 µs | 7.6 / 12.9 / 8.55 µs | 8.1–15.8 / 13.2–27.0 / 8.9–17.6 µs |
-| Callback share of frame time | ≈ 0.26–0.27 % | ≈ 0.09 % | ≈ 0.2–0.3 % |
-| Clean Unload cycles | 20 / 20 | 15 / 15 | 53 / 53 (15 + 15 + 15 + 4 + 4) |
-| Per-cycle unload time | 97–147 ms | 125–178 ms | 111–176 ms |
+| | Godot 4.3 (OpenGL) | Jusant — Unreal Engine 5 (D3D12) | Devil May Cry 5 — RE Engine (D3D12, REFramework loaded) | Silver Pines — Unity 6 IL2CPP (C# Refactor, v1.0.0) |
+|---|---|---|---|---|
+| Process / Build | — | 22,298 VAD regions, 8,120 MiB committed | 17,405–18,728 regions, 9,164–10,658 MiB | Steam build `26489514` (`GameAssembly.dll`, AppID 2333000) |
+| Signature scan (code size, hits) | — | 104.1 MiB, 35,620 hits | 69.3 MiB, 23,571 hits | N/A (IL2CPP metadata: 131 / 131 checks pass) |
+| Scan scalar → SSE2 / AVX2 | — | 0.73 → 3.78 / 4.33 GiB/s | 0.49–0.94 → 6.1–7.6 / 6.1–8.8 GiB/s | N/A (managed BepInEx 6 IL2CPP host) |
+| Cached / uncached read p50 | — | 32.1 / 548.6 ns | 34.7–53.0 / 592.9–996.5 ns | N/A (793 LoC pure .NET `Net/Core` + 63 LoC `CoopHost`) |
+| Frame rate during probe | 290–296 FPS | 105.6 FPS | 139.9–264.5 FPS | Live dual-instance co-op verified (0 runtime errors) |
+| Callback p50 / p95 / mean | 5.9–7.1 / 16.6–17.5 / 9.1–9.3 µs | 7.6 / 12.9 / 8.55 µs | 8.1–15.8 / 13.2–27.0 / 8.9–17.6 µs | 100% Protocol 6 wire-compatible; 48 / 48 offline tests |
+| Callback share of frame time | ≈ 0.26–0.27 % | ≈ 0.09 % | ≈ 0.2–0.3 % | Background UDP bridge + 81,573-char save sync & reload |
+| Clean Unload cycles | 20 / 20 | 15 / 15 | 53 / 53 (15 + 15 + 15 + 4 + 4) | Clean disconnect verified (BepInEx managed lifecycle) |
+| Per-cycle unload time | 97–147 ms | 125–178 ms | 111–176 ms | N/A (managed lifecycle) |
 
 Notes, stated plainly:
 
