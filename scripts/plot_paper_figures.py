@@ -578,6 +578,88 @@ def fig9(root: Path, out: Path):
     return save(fig, out, "fig9_reengine_dmc5")
 
 
+# --------------------------------------------------------------------------
+# Fig. 10 - what drives VirtualQuery cost (results/virtualquery_cost_sweep.csv)
+# --------------------------------------------------------------------------
+def fig10(root: Path, out: Path):
+    from matplotlib.patches import Patch
+
+    df = read(root, "results/virtualquery_cost_sweep.csv")
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(COL2, 2.55))
+
+    vad = df[df.factor == "vad_count"]
+    series = [
+        ("vq_per_read", 0, 16, C["grey"], "o", "-", "VirtualQuery per read"),
+        ("vq_per_read", 4, 16, C["red"], "o", "--", "VirtualQuery per read, 4 churn threads"),
+        ("vespera_cache", 0, 16, C["blue"], "s", "-", "Region cache, W=16"),
+        ("vespera_cache", 4, 16, C["sky"], "s", "--", "Region cache, W=16, churn"),
+        ("vespera_cache", 0, 64, C["orange"], "^", "-", "Region cache, W=64 (> 16 slots)"),
+    ]
+    for path, churn, w, col, mk, ls, lab in series:
+        sub = vad[(vad.path == path) & (vad.churn_threads == churn) & (vad.working_set == w)].sort_values("measured_vads")
+        ax1.plot(sub.measured_vads, sub.p50_ns, marker=mk, ms=3, lw=1.0, ls=ls, color=col, label=lab)
+    ax1.set_xscale("log")
+    ax1.set_yscale("log")
+    ax1.set_xlabel("VADs in process (measured)")
+    ax1.set_ylabel("Per-read latency p50 (ns)")
+    ax1.set_title("(a) VAD count: flat")
+    ax1.legend(loc="center", fontsize=5.6, ncol=2)
+
+    run = df[df.factor == "run_length"]
+    for path, col, mk, lab in (("vq_per_read", C["red"], "o", "VirtualQuery per read"),
+                               ("vespera_cache", C["blue"], "s", "Region cache (W=16)")):
+        sub = run[run.path == path].sort_values("region_kib")
+        mib = sub.region_kib / 1024.0
+        ax2.plot(mib, sub.p50_ns, marker=mk, ms=3, lw=1.0, color=col, label=f"{lab} p50")
+        ax2.fill_between(mib, sub.p50_ns, sub.p99_ns, color=col, alpha=0.15, lw=0)
+    ax2.set_xscale("log")
+    ax2.set_yscale("log")
+    ax2.set_xlabel("Resident run after queried address (MiB)")
+    ax2.set_ylabel("Per-read latency (ns)")
+    ax2.set_title("(b) Resident run length: dominant")
+    ax2.legend(loc="upper left", fontsize=5.8, handles=ax2.get_legend_handles_labels()[0] +
+               [Patch(color=C["grey"], alpha=0.25, label="p50-p99 band")])
+    return save(fig, out, "fig10_virtualquery_cost")
+
+
+# --------------------------------------------------------------------------
+# Fig. 11 - concurrent PAGE_GUARD tripwire race (results/guard_race_stress.csv)
+# --------------------------------------------------------------------------
+def fig11(root: Path, out: Path):
+    df = read(root, "results/guard_race_stress.csv")
+    df = df[(df.reader != "no_reader") & (df.readers == 4)].copy()
+    df["miss_pct"] = df.tripwire_missed / df.cycles * 100
+    df["spur_pct"] = df.spurious_faults / df.cycles * 100
+    df["ok_pct"] = df.reader_ok_ratio * 100
+    variants = [("seh_only", "SEH only (no re-arm)", C["grey"], "X"),
+                ("vq_per_read_rearm", "VirtualQuery per read + re-arm", C["purple"], "D"),
+                ("vespera_cache_ttl0", "Region cache, TTL 0", C["red"], "o"),
+                ("vespera_cache_ttl1", "Region cache, TTL 1 ms", C["orange"], "o"),
+                ("vespera_cache_ttl10", "Region cache, TTL 10 ms", C["green"], "o"),
+                ("vespera_cache_ttl100", "Region cache, TTL 100 ms (default)", C["blue"], "s")]
+    fig, axes = plt.subplots(1, 2, figsize=(COL2, 2.7), sharey=True)
+    for ax, (pc, title) in zip(axes, (("hammer", "(a) Unpaced readers"), ("frame300", "(b) 300 FPS frame bursts"))):
+        for rd, lab, col, mk in variants:
+            sub = df[(df.reader == rd) & (df.pacing == pc)]
+            if sub.empty:
+                continue
+            x, y = sub.ok_pct.mean(), sub.miss_pct.mean()
+            ax.errorbar(x, y, xerr=[[x - sub.ok_pct.min()], [sub.ok_pct.max() - x]],
+                        yerr=[[y - sub.miss_pct.min()], [sub.miss_pct.max() - y]], fmt=mk, ms=4.5, color=col,
+                        ecolor=col, elinewidth=0.6, capsize=1.5, label=lab)
+            ax.scatter(x, max(sub.spur_pct.mean(), 1e-3), marker="_", s=60, color=col, zorder=3)
+        ax.set_yscale("log")
+        ax.set_ylim(1e-3, 200)
+        ax.set_xlim(-3, 103)
+        ax.set_xlabel("Reader availability: reads returning data (%)")
+        ax.set_title(title)
+    axes[0].set_ylabel("Host tripwire cycles missed (%)")
+    axes[1].legend(loc="upper left", fontsize=5.4)
+    axes[0].text(0.02, 0.97, "4 readers; markers = missed tripwires,\n'_' = spurious faults; whiskers = min-max of 5 runs",
+                 transform=axes[0].transAxes, va="top", fontsize=5.4, color="#333333")
+    return save(fig, out, "fig11_guard_race")
+
+
 def main() -> int:
     here = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -589,7 +671,8 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     setup_style()
     print(f"plot_paper_figures: reading {args.root} -> {out}")
-    figs = {"fig2": fig2, "fig3": fig3, "fig4": fig4, "fig5": fig5, "fig6": fig6, "fig7": fig7, "fig8": fig8, "fig9": fig9}
+    figs = {"fig2": fig2, "fig3": fig3, "fig4": fig4, "fig5": fig5, "fig6": fig6, "fig7": fig7, "fig8": fig8, "fig9": fig9,
+            "fig10": fig10, "fig11": fig11}
     targets = [figs[args.only]] if args.only else list(figs.values())
     written = []
     try:

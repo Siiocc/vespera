@@ -62,6 +62,34 @@ Beyond native C++ injection, Vespera's layer boundaries were validated on a comm
 - **Layer decomposition**: Replaced the 1,137-LoC monolithic `SteamNetManager` and 100-LoC `LocalLink` with a **793-LoC pure .NET, Unity-free `Net/Core`** (`ITransport`, lock-free `SpscQueue`, dual-mode `NetBridge`, `CoopSession`), three pluggable transports (`SteamLobbyTransport`, `LocalUdpTransport`, `LoopbackTransport`), and a **63-LoC** `CoopHost` MonoBehaviour.
 - **Verification**: Preserved **100% byte-identical Protocol 6 wire compatibility** with v0.7.0, unlocked **48 / 48 offline .NET unit tests** (previously 0 without launching Unity), passed **131 / 131** IL2CPP metadata compatibility checks against `GameAssembly.dll`, and passed **live dual-instance verification** (Steam build `26489514`) with zero errors (UDP bridging, room sync, bidirectional teleportation, 81,573-character full save transfer with level reload, and clean disconnect).
 
+### Controlled Safe-Read Experiments (`safe_read_stress`, Tier 1)
+
+**What makes `VirtualQuery` validation expensive** ([`results/virtualquery_cost_sweep.csv`](results/virtualquery_cost_sweep.csv), Fig. 10). The cost is set by the resident run of identically-protected pages *after* the queried address (the kernel walks it to report `RegionSize`), not by the number of VADs:
+
+| Factor varied | `VirtualQuery` per read (p50) | Region cache (p50) |
+|---|---:|---:|
+| 302 → 65,586 VADs (4 KiB regions) | 262.5 → 287.5 ns (flat) | 31–38 ns |
+| + 4 threads churning `VirtualAlloc`/`VirtualFree` | ~460 ns | 38–50 ns |
+| Resident run 4 KiB → 1 MiB → 16 MiB → 64 MiB | 219 ns → 2.54 µs → 41.7 µs → **597 µs** | 31–38 ns |
+| 64 spans cycling through 16 slots (capacity overflow) | 258 ns | 313 ns (miss ratio 1.0, ~20% slower) |
+
+**Concurrent `PAGE_GUARD` race** ([`results/guard_race_stress.csv`](results/guard_race_stress.csv), Fig. 11). A host thread arms a guard page and touches it, expecting one fault; then disarms it and touches it, expecting none. Four readers read the same page concurrently. 6,100,000 host cycles, 0 crashes, 0 wrong values:
+
+| Read strategy (4 readers) | Missed tripwires, unpaced | Missed, 300 FPS bursts | Availability, 300 FPS |
+|---|---:|---:|---:|
+| SEH only, no re-arm | 100.0% | 1.54% | 96.9% |
+| `VirtualQuery` per read + re-arm | 0.96% | 0.043% | 49.0% |
+| Region cache, TTL 0 | 46.5% | 0.81% | 73.9% |
+| Region cache, TTL 1 / 10 ms | 0.15% / 0.14% | 0.077% / 0.079% | 6.8% / 7.2% |
+| **Region cache, TTL 100 ms (default)** | **0.018%** | **0.013%** | **1.2%** |
+
+Re-arming is necessary but not sufficient: 20–80% of the guards a reader consumes are still missed by a concurrently probing host, so guard preservation is a *bounded* property, not a guarantee. The negative-cache TTL is the lever, at an availability cost under this adversarial ~25 µs toggling. TTL 1 ms and 10 ms behave identically because expiry uses `GetTickCount64` (~15.6 ms ticks).
+
+```powershell
+out\build\msvc-x64-release\bin\Release\safe_read_stress.exe --mode vq --csv results
+out\build\msvc-x64-release\bin\Release\safe_read_stress.exe --mode guard --csv results
+```
+
 ### Head-to-Head Baseline: Vespera vs. Frida 16.7.19
 
 Equivalent 16× `uint32` read-only workload on identical 60 Hz `dummy_game_tick` hooks ($n=10$ independent runs each, [`results/frida_vs_vespera_equiv16.csv`](results/frida_vs_vespera_equiv16.csv), plus end-to-end & 20-cycle lifecycle CSVs):
@@ -97,7 +125,7 @@ Engineering rules: `/std:c++20 /W4 /WX` with zero warnings, `Result<T>` errors (
 ```powershell
 cmake --preset msvc-x64-release
 cmake --build --preset msvc-x64-release
-ctest --preset msvc-x64-release --output-on-failure   # 90 Catch2 tests
+ctest --preset msvc-x64-release --output-on-failure   # 91 Catch2 tests
 ```
 
 Dependencies (SafetyHook, Zydis, ENet, Lua, sol2, spdlog, Catch2) are fetched by CMake. The optional Steamworks P2P backend needs `$env:STEAMWORKS_SDK_DIR` set before configuring.

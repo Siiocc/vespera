@@ -1572,3 +1572,69 @@ TEST_CASE("AddressProbeSet circuit breaker retires a freed heap address after N 
         CHECK(acc.read_cache_misses() >= set.total_failures() - 1);
     }
 }
+
+TEST_CASE("LocalMemoryAccessor shared by readers survives concurrent PAGE_GUARD toggling",
+          "[memory][accessor][cache][guard][concurrency]") {
+    // A host thread arms and disarms a guard page while four readers read it
+    // through one shared accessor, with and without the negative cache. The
+    // interleaving is nondeterministic; the assertions are not: no crash, no
+    // torn or wrong value, and once readers are quiescent the host's guard is
+    // never left consumed by a read.
+    const std::size_t pg = page_size();
+    for (uint32_t ttl : {100u, 0u}) {
+        CAPTURE(ttl);
+        VirtualBlock block(pg, PAGE_READWRITE);
+        auto* words = static_cast<uint32_t*>(block.base);
+        for (std::size_t i = 0; i < pg / 4; ++i) words[i] = 0xC0DE0000u + static_cast<uint32_t>(i);
+        const Address target = block.addr(64);
+        const uint32_t expected = 0xC0DE0000u + 16u;
+
+        LocalMemoryAccessor acc;
+        acc.set_negative_cache_ttl_ms(ttl);
+        std::atomic<bool> stop{false};
+        std::atomic<uint64_t> ok{0}, wrong{0}, refused{0};
+        std::vector<std::thread> readers;
+        for (int i = 0; i < 4; ++i) {
+            readers.emplace_back([&] {
+                uint64_t o = 0, w = 0, r = 0;
+                while (!stop.load(std::memory_order_relaxed)) {
+                    auto v = acc.read<uint32_t>(target);
+                    if (!v) {
+                        ++r;
+                    } else if (v.value() != expected) {
+                        ++w;
+                    } else {
+                        ++o;
+                    }
+                }
+                ok += o;
+                wrong += w;
+                refused += r;
+            });
+        }
+        for (int c = 0; c < 3000; ++c) {
+            DWORD old = 0;
+            REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE | PAGE_GUARD, &old));
+            std::this_thread::yield();
+            REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE, &old));
+            std::this_thread::yield();
+        }
+        stop = true;
+        for (auto& t : readers) t.join();
+
+        CHECK(wrong.load() == 0);
+        CHECK(ok.load() + refused.load() > 0);
+
+        // Quiescent: arm once more; a read must refuse and leave the guard armed,
+        // whether it hits a stale Valid span (fault + re-arm) or VirtualQuery.
+        DWORD old = 0;
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE | PAGE_GUARD, &old));
+        for (int i = 0; i < 3; ++i) {
+            CHECK(acc.read<uint32_t>(target).code() == ErrorCode::AccessDenied);
+            MEMORY_BASIC_INFORMATION mbi{};
+            REQUIRE(::VirtualQuery(block.base, &mbi, sizeof(mbi)) != 0);
+            CHECK((mbi.Protect & PAGE_GUARD) != 0);
+        }
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE, &old));
+    }
+}

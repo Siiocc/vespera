@@ -62,6 +62,34 @@
 - **分层解耦**：消除了 1,137 LoC 的单体 `SteamNetManager` 和 100 LoC 的 `LocalLink`，拆分为 **793 LoC 纯 .NET、零 Unity 依赖的 `Net/Core`**（`ITransport`、无锁 `SpscQueue`、双模式 `NetBridge`、`CoopSession`）、三种可插拔传输层（`SteamLobbyTransport`、`LocalUdpTransport`、`LoopbackTransport`）以及仅 **63 LoC** 的薄层 `CoopHost` MonoBehaviour。
 - **实测与兼容性验证**：与 v0.7.0 保持 **100% 字节级 Protocol 6 协议兼容**，解锁 **48 / 48 项离线 .NET 单元测试**（此前必须启动 Unity 才能测），通过 **131 / 131** 项 `GameAssembly.dll` IL2CPP 元数据兼容性检查，并在 Steam 版本 `26489514` 上通过**实机双开联机验证**（后台线程 UDP 桥接、房间同步、双向传送、81,573 字符完整存档跨场景重载与干净断开，零错误）。
 
+### 安全读取受控实验（`safe_read_stress`，Tier 1）
+
+**`VirtualQuery` 校验到底贵在哪里**（[`results/virtualquery_cost_sweep.csv`](results/virtualquery_cost_sweep.csv)，Fig. 10）。决定开销的是被查询地址**之后**连续驻留、属性相同的页面长度（内核要沿页表走完它才能报告 `RegionSize`），而不是 VAD 数量：
+
+| 变量 | 每次读都 `VirtualQuery`（p50） | 区域缓存（p50） |
+|---|---:|---:|
+| 302 → 65,586 个 VAD（4 KiB 区域） | 262.5 → 287.5 ns（基本不变） | 31–38 ns |
+| + 4 个线程反复 `VirtualAlloc`/`VirtualFree` | 约 460 ns | 38–50 ns |
+| 驻留长度 4 KiB → 1 MiB → 16 MiB → 64 MiB | 219 ns → 2.54 µs → 41.7 µs → **597 µs** | 31–38 ns |
+| 64 个区域轮流挤 16 个槽位（容量溢出） | 258 ns | 313 ns（缺失率 1.0，约慢 20%） |
+
+**并发 `PAGE_GUARD` 竞争**（[`results/guard_race_stress.csv`](results/guard_race_stress.csv)，Fig. 11）。宿主线程给页面加 guard 后自己去碰，预期恰好触发一次；再撤掉 guard 后去碰，预期不触发。4 个读线程同时读同一页。共 6,100,000 个宿主周期，0 崩溃、0 错值：
+
+| 读取策略（4 读线程） | 漏掉的绊线（不限速） | 漏掉（300 FPS 突发） | 可用率（300 FPS） |
+|---|---:|---:|---:|
+| 只用 SEH，不重新布防 | 100.0% | 1.54% | 96.9% |
+| 每次读都 `VirtualQuery` + 重新布防 | 0.96% | 0.043% | 49.0% |
+| 区域缓存，TTL 0 | 46.5% | 0.81% | 73.9% |
+| 区域缓存，TTL 1 / 10 ms | 0.15% / 0.14% | 0.077% / 0.079% | 6.8% / 7.2% |
+| **区域缓存，TTL 100 ms（默认）** | **0.018%** | **0.013%** | **1.2%** |
+
+重新布防是必要的但不够：读线程消耗掉的 guard 里仍有 20–80% 会被并发探测的宿主漏掉，所以“保住宿主 guard”只能是**有界**性质，不是保证。真正起作用的是负缓存 TTL，代价是在这种约 25 µs 一次的对抗性切换下可用率很低。TTL 1 ms 和 10 ms 表现一样，因为过期判断用的是 `GetTickCount64`（约 15.6 ms 一跳）。
+
+```powershell
+out\build\msvc-x64-release\bin\Release\safe_read_stress.exe --mode vq --csv results
+out\build\msvc-x64-release\bin\Release\safe_read_stress.exe --mode guard --csv results
+```
+
 ### 外部竞品同条件对比：Vespera vs. Frida 16.7.19
 
 在同一 60 Hz 宿主目标（`dummy_game_tick`）上执行**等价的 16 次 `uint32` 只读负载**（每模式 $n=10$ 轮独立进程，见 [`results/frida_vs_vespera_equiv16.csv`](results/frida_vs_vespera_equiv16.csv) 及端到端/20 轮生命周期 CSV）：
@@ -97,7 +125,7 @@
 ```powershell
 cmake --preset msvc-x64-release
 cmake --build --preset msvc-x64-release
-ctest --preset msvc-x64-release --output-on-failure   # 90 个 Catch2 测试
+ctest --preset msvc-x64-release --output-on-failure   # 91 个 Catch2 测试
 ```
 
 依赖（SafetyHook、Zydis、ENet、Lua、sol2、spdlog、Catch2）由 CMake 自动拉取。可选的 Steamworks P2P 后端需要在配置前设置 `$env:STEAMWORKS_SDK_DIR`。

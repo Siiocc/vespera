@@ -22,7 +22,7 @@
 
 \begin{document}
 
-\title{\textbf{\Large Vespera: A Non-Invasive Runtime Instrumentation and State-Synchronization Architecture for Unmodified 3D Engines\\}}
+\title{\textbf{\Large Vespera: Lifecycle-Safe Runtime Observability for Unmodified 3D Engines\\}}
 
 \author{Siyuan Li$^{1,*}$\\
 	\normalsize $^{1}$China University of Mining and Technology, Xuzhou, China\\
@@ -33,12 +33,12 @@
 \maketitle
 
 \begin{abstract}
-Observing, diagnosing, and synchronizing runtime state inside unmodified, stripped 3D game engines without source code or debug symbols exposes recurring systems-reliability pathologies that rarely surface in synthetic prototypes: kernel Virtual Address Descriptor (VAD) traversal amplification in multi-gigabyte heaps, cache penetration when engines dynamically reclaim sampled heap blocks, game-thread coupling to UDP congestion control, and use-after-free crashes during mid-session DLL unloading. We present Vespera, a Windows x64 C++20 runtime instrumentation and state-synchronization architecture built around explicit fail-closed safety invariants. Building on our offline pointer-recovery framework (mem-pointer-lab), Vespera contributes: (1) a 16-slot VAD-region safe-read cache with SEH guard-page re-arming, short-TTL negative caching, and a probe circuit breaker that achieves 17.1x--17.4x median (126x--427x mean) read-latency speedups in 8--10 GiB heaps and cuts post-free VirtualQuery calls by about 800x under fault injection; (2) a lock-free SPSC NetBridge and epoch-fenced SceneTransitionBarrier that eliminate 6.2 percent spurious frame-coupled UDP drops and record zero deadlocks across 300 fault-injected trials; (3) a 7-step quiescent Clean Unload protocol paired with code-enforced fail-closed refusal-stop semantics; and (4) dual hot-reloadable C++ DLL and Lua adapters. Across 90 automated unit/integration tests, an equivalent 16-read workload comparison against Frida 16.7.19 across 10 independent runs (2.0x faster than exception-guarded JS reads, 2.8x faster than range-cached reads, and 59x faster than per-read live range queries; exact Mann-Whitney test, p below 0.0001), fully reproducible synthetic and open-source Godot 4.3-stable (300 FPS, zero observed transform error across 10 scripted moves, 20/20 Clean Unloads) baselines, read-only diagnostics on two commercial DirectX 12 titles---Unreal Engine 5 (Jusant, 8.1 GiB, 15/15 Clean Unloads) and Capcom RE Engine (Devil May Cry 5, 10.4 GiB, REFramework co-resident, 53/53 Clean Unloads)---and a live-verified Unity 6 IL2CPP cooperative-mod refactoring (Silver Pines Coop v1.0.0), Vespera achieves 138/138 crash-free live unload cycles with sub-0.3 percent frame-time overhead.
+Observing runtime state inside unmodified 3D engines without source code requires an in-process observer whose reads, threads, and own unloading must never destabilize the host. We present Vespera, a Windows x64 runtime that treats this as a lifecycle-safety problem and states its guarantees as an explicit contract that separates properties enforced deterministically in code from properties that can only be bounded and measured. Three findings shape the design. First, a controlled sweep shows that validating each read with VirtualQuery costs time proportional to the resident run of pages after the queried address, not to the number of virtual address descriptors: from 219 ns for a 4 KiB region to 597 microseconds for 64 MiB, while 65,586 descriptors leave it flat. A 16-slot region cache keeps reads at 31 to 38 ns and gives 17x median speedups in 8 to 10 GiB commercial heaps. Second, reads through a cache can consume the host's one-shot guard pages. A concurrent race experiment over 6,100,000 host tripwire cycles shows that re-arming a consumed guard still loses 20 to 80 percent of those tripwires, so guard preservation can be bounded but not guaranteed from user mode; a negative-cache lifetime trades read availability against tripwire safety along a measured curve. Third, a Dekker-style handshake, in-flight hook counters, and a keep-mapped fallback make unloading deterministic: 138 of 138 live unload cycles across Godot 4.3, Unreal Engine 5, and RE Engine titles completed without a host crash. Vespera also isolates networking from the frame thread, eliminating 6.2 percent spurious drops with zero deadlocks in 300 fault-injected scene transitions, reads about 2x faster than Frida 16.7.19 on an equivalent workload, and passes 91 automated tests.
 \end{abstract}
 \IEEEoverridecommandlockouts
 \vspace{1.5ex}
 \begin{keywords}
-\itshape runtime instrumentation; software reliability; 3D game engines; safe memory probing; lock-free SPSC; Clean Unload
+\itshape runtime observability; software reliability; safe memory reads; guard pages; quiescent unloading; 3D engines
 \end{keywords}
 
 \IEEEpeerreviewmaketitle
@@ -51,17 +51,17 @@ Adding cooperative multiplayer, live telemetry, or deterministic state synchroni
 
 In our prior work~\cite{li2026mempointerlab,li2026mempointerlab_sw}, we solved the \emph{offline/external localization} problem---recovering ASLR-invariant multi-level pointer chains from 64-bit 3D engine heaps using Compressed Sparse Row Pointer Maps (CSR-PM) and Asymmetric Meet-in-the-Middle pruning. Yet turning recovered pointer chains into a live, frame-synchronized, networked multiplayer runtime introduces four distinct systems challenges:
 \begin{enumerate}
-    \item \textbf{Kernel VAD amplification in real 3D engines:} Validating in-process memory reads via \texttt{VirtualQuery} before every dereference appears cheap in small test processes ($\sim$0.25\,$\mu$s), but we observe a 22$\times$ slowdown ($\sim$5.5\,$\mu$s/call) inside a real Godot~4.3 heap due to deep Windows kernel Virtual Address Descriptor (VAD) trees~\cite{russinovich2017windows}. Naively removing \texttt{VirtualQuery} and relying solely on Structured Exception Handling (SEH), however, silently clears \texttt{PAGE\_GUARD} tripwires used by host engines.
+    \item \textbf{Validation cost in real engine heaps:} Validating in-process memory reads via \texttt{VirtualQuery} before every dereference appears cheap in small test processes ($\sim$0.25\,$\mu$s), but costs $\sim$5.5\,$\mu$s per call inside a real Godot~4.3 heap. A controlled sweep shows the cause is not the number of Virtual Address Descriptors (VADs)~\cite{russinovich2017windows} but the resident run of identically-protected pages after the queried address, which \texttt{VirtualQuery} walks to report a region size. Removing \texttt{VirtualQuery} and relying solely on Structured Exception Handling (SEH), however, consumes the host's one-shot \texttt{PAGE\_GUARD} tripwires.
     \item \textbf{Frame-time isolation:} Performing network polling or serialization directly inside the hooked render/tick thread introduces tail-latency spikes (p99 $> 200\,\mu$s) and packet drops.
     \item \textbf{Distributed scene transitions:} Uncoordinated level loads across peers cause stale state overwrites and deadlocks when one peer disconnects or times out mid-transition.
     \item \textbf{Quiescent Clean Unload:} Detaching inline/VTable hooks and calling \texttt{FreeLibraryAndExitThread} while the game thread is executing inside a detour callback or adapter script causes immediate use-after-free crashes.
 \end{enumerate}
 
-We present \textbf{Vespera}, an open-source Windows x64 C++20 runtime instrumentation and state-synchronization architecture (\url{https://github.com/Siiocc/vespera}, Artifact DOI: \url{https://doi.org/10.5281/zenodo.24630217}) targeting live telemetry, automated QA diagnostics, and cooperative state synchronization (evaluated as a primary case study) on unmodified binaries. Rather than treating instrumentation as an ad-hoc collection of utilities, our contributions address three empirical reliability pathologies and an explicit safety boundary:
+We present \textbf{Vespera}, an open-source Windows x64 C++20 runtime instrumentation and state-synchronization architecture (\url{https://github.com/Siiocc/vespera}, Artifact DOI: \url{https://doi.org/10.5281/zenodo.24630217}) targeting live telemetry, automated QA diagnostics, and cooperative state synchronization (evaluated as a primary case study) on unmodified binaries. These challenges share one structure: an observer living inside a process it does not own must keep its reads, its threads, and its own removal from changing the host's behavior, and it must do so without source code, compiler-inserted update points, or exclusive control of the hook chain. We call this \emph{lifecycle-safe runtime observability} and make three contributions:
 \begin{itemize}
-    \item \textbf{Resolving VAD amplification and heap-reclaim cache penetration} (Section~\ref{sec:probe}): Combining a 16-slot VAD-region read cache with SEH \texttt{PAGE\_GUARD} re-arming, short-TTL negative caching (100\,ms), and a 3-failure probe circuit breaker yields 17.1$\times$--17.4$\times$ median (126$\times$--427$\times$ mean) read-latency reductions in 8--10\,GiB commercial heaps and cuts post-free \texttt{VirtualQuery} penetration by $\approx$800$\times$ without disarming host guard pages.
-    \item \textbf{Frame-decoupled state synchronization and fail-closed lifecycle safety} (Sections~\ref{sec:net}--\ref{sec:lifecycle}): Dual 64B-aligned SPSC rings eliminate 6.2\% spurious frame-coupled ENet drops (8.0\,$\mu$s vs.\ 63.0\,$\mu$s p50), an epoch-fenced barrier achieves 0/300 deadlocks, and a 7-step quiescent Clean Unload protocol combined with code-enforced \emph{fail-closed refusal-stop} semantics achieves 138/138 crash-free live unload cycles.
-    \item \textbf{Two-tier reproducible and commercial evaluation} (Section~\ref{sec:eval}): We pair 100\% artifact-reproducible synthetic and open-source Godot~4.3-stable (300\,FPS) baselines with live read-only diagnostics on commercial UE5 DX12 (\emph{Jusant}, 8.1\,GiB) and RE Engine DX12 (\emph{Devil May Cry~5}, 10.4\,GiB, co-resident with REFramework), plus an architectural transferability refactoring on commercial Unity~6 IL2CPP.
+    \item \textbf{An observability safety contract} (Section~\ref{sec:safety}): explicit properties for reads, execution, and unloading, each classified as \emph{guaranteed} (enforced deterministically in code and covered by tests) or \emph{bounded} (inherently racy in user mode, so measured instead of claimed), together with the lifecycle state machine that enforces the unload guarantees, including a keep-mapped fallback when quiescence cannot be proven within a deadline.
+    \item \textbf{A corrected cost model and region-cached safe reads} (Section~\ref{sec:probe}): a controlled sweep showing that \texttt{VirtualQuery} validation cost is governed by resident run length rather than VAD count (219\,ns to 597\,$\mu$s), and a 16-slot region cache with guard re-arming, short-TTL negative caching, and a probe circuit breaker that removes that cost (17.1$\times$--17.4$\times$ median speedups in 8--10\,GiB commercial heaps) while exposing the availability--safety trade-off of its negative cache as a measured result rather than a claim.
+    \item \textbf{Cross-layer validation} (Section~\ref{sec:eval}): a concurrent guard-page race experiment, fault-injected scene transitions, 138/138 live unload cycles, an equivalent-workload Frida baseline, and live runs on Godot~4.3, Unreal Engine~5 (\emph{Jusant}), and RE Engine (\emph{Devil May Cry~5}), plus a Unity~6 IL2CPP transferability study.
 \end{itemize}
 
 \emph{Ethical Scope:} Vespera is designed exclusively for cooperative retrofitting of single-player games, legacy software instrumentation, and automated QA diagnostics. It provides no anti-cheat bypass, kernel driver, or obfuscation-evasion mechanisms and must not be used to tamper with competitive online titles.
@@ -89,20 +89,29 @@ Figure~\ref{fig1:arch} illustrates Vespera's architecture. Unlike monolithic mod
 To avoid MSVC C2712 errors (mixing SEH \texttt{\_\_try/\_\_except} with C++ object unwinding) and C++23 dependency constraints, Vespera compiles strictly under \texttt{/std:c++20 /W4 /WX}, isolates SEH memory primitives in pure-C translation units (\texttt{seh\_guard.c}), and propagates errors via a zero-exception \texttt{vespera::Result<T>} type.
 
 % =============================================================================
-\section{Runtime Memory Probe and VAD-Region Caching}
+\section{Runtime Memory Probe and Region-Cached Safe Reads}
 \label{sec:probe}
 % =============================================================================
 
 \subsection{AVX2/SSE2 Pattern Scanning and Pointer Chains}
 To locate dynamic anchors without PDB symbols, \texttt{PatternScanner} compiles IDA-style signatures with byte wildcards (\texttt{?}/\texttt{??}) into value/mask vectors and dispatches at runtime to AVX2 (32\,B/iter), SSE2 (16\,B/iter), or scalar kernels, with RIP-relative instruction target resolution. Recovered ASLR-invariant chains from \texttt{mem-pointer-lab}~\cite{li2026mempointerlab} are evaluated every frame via \texttt{PointerChain::resolve()} and monitored for state deltas by \texttt{MemoryWatcher}.
 
-\subsection{The Real-Engine VAD Amplification Trap}
-In small synthetic test processes, pre-validating every in-process read with \texttt{VirtualQuery} before calling SEH-guarded \texttt{memcpy} costs only $\sim$0.25\,$\mu$s. However, when profiling Vespera inside an unmodified Godot 4.3-stable process (166\,MiB heap, 300\,FPS OpenGL~3.3), we discovered that each \texttt{VirtualQuery} call surged 22$\times$ to $\sim$5.5\,$\mu$s due to kernel-mode VAD tree traversal. Consequently, resolving a 5-level \texttt{Node3D} chain on the host cost 12.5\,$\mu$s, inflating the host frame callback to 65.7\,$\mu$s mean (10$\times$ higher than the client's 6.0\,$\mu$s, which only wrote on incoming packets).
+\subsection{What Makes Safe-Read Validation Expensive}
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{../figures/fig10_virtualquery_cost.pdf}
+    \caption{Controlled \texttt{VirtualQuery} cost sweep (\texttt{virtualquery\_cost\_sweep.csv}). (a) Growing the process from 302 to 65,586 VADs leaves per-read validation cost flat; allocator churn and cache-capacity overflow (64 spans cycling through 16 slots) shift it by a constant. (b) Placing each read at the start of a resident region of $L$ bytes makes \texttt{VirtualQuery} cost grow from 219\,ns ($L{=}4$\,KiB) to 597\,$\mu$s ($L{=}64$\,MiB), while the region cache stays at 31--38\,ns.}
+    \label{fig10:vq}
+\end{figure*}
+
+In small synthetic test processes, pre-validating every in-process read with \texttt{VirtualQuery} before calling SEH-guarded \texttt{memcpy} costs only $\sim$0.25\,$\mu$s. Inside an unmodified Godot 4.3-stable process (166\,MiB heap, 300\,FPS OpenGL~3.3), each call instead cost $\sim$5.5\,$\mu$s. Consequently, resolving a 5-level \texttt{Node3D} chain on the host cost 12.5\,$\mu$s, inflating the host frame callback to 65.7\,$\mu$s mean (10$\times$ higher than the client's 6.0\,$\mu$s, which only wrote on incoming packets).
+
+We initially attributed this to deep kernel VAD trees. A controlled, engine-free sweep (Fig.~\ref{fig10:vq}) refutes that explanation. Growing the process from 302 to 65,586 VADs leaves per-read \texttt{VirtualQuery} cost essentially flat (262.5 to 287.5\,ns p50), and four threads churning \texttt{VirtualAlloc}/\texttt{VirtualFree} raise it by a constant ($\sim$460\,ns p50, $\sim$900\,ns p99). The dominant factor is the \emph{resident run} following the queried address: because \texttt{VirtualQuery} reports \texttt{RegionSize}, the kernel walks forward over every resident page with identical attributes. With each target at the start of a committed, fully touched region, per-read cost rises from 219\,ns (4\,KiB) to 2.54\,$\mu$s (1\,MiB), 41.7\,$\mu$s (16\,MiB), and 597\,$\mu$s (64\,MiB); querying the last page of the same region costs $\sim$0.2\,$\mu$s. Engine heaps are exactly this shape---large arenas committed once and kept resident---so validation cost is set by where a pointer lands inside an arena, not by process size. This explains both the per-engine differences and the extreme tails we observe on commercial titles (Section~\ref{sec:eval}), and it means any safe-read scheme that calls \texttt{VirtualQuery} per dereference has unbounded worst-case cost.
 
 Simply deleting \texttt{VirtualQuery} and relying on raw SEH is unsafe: on Windows, reading a \texttt{PAGE\_GUARD} page triggers \texttt{EXCEPTION\_GUARD\_PAGE} and \emph{atomically clears} the \texttt{PAGE\_GUARD} bit, silently disarming stack guard pages or engine trap pages.
 
 \subsection{VAD-Region Read Cache with SEH Guard Re-Arming}
-Algorithm~\ref{alg:vad_cache} presents our solution inside \texttt{LocalMemoryAccessor}. Each accessor instance maintains a 16-entry ring of validated readable spans \texttt{CachedSpan} protected by a \texttt{std::shared\_mutex} (zero global state). On a read, a shared lock checks whether $[a, a+n)$ falls within a cached non-executable, non-guard span; on a hit, \texttt{vsp\_seh\_memcpy\_ex} copies directly in user space with zero syscalls. If the host OS or game re-protects or frees a cached page in the interim, SEH catches \texttt{EXCEPTION\_GUARD\_PAGE} (evicting the slot and calling \texttt{rearm\_guard\_page()} via \texttt{VirtualProtect} to restore \texttt{PAGE\_GUARD}) or \texttt{EXCEPTION\_ACCESS\_VIOLATION} (evicting the slot) and returns \texttt{AccessDenied}. Writes never consult the read cache.
+Algorithm~\ref{alg:vad_cache} presents our solution inside \texttt{LocalMemoryAccessor}. Each accessor instance maintains a 16-entry ring of validated readable spans \texttt{CachedSpan} protected by a \texttt{std::shared\_mutex} (zero global state). On a read, a shared lock checks whether $[a, a+n)$ falls within a cached span that \texttt{VirtualQuery} reported readable; on a hit, \texttt{vsp\_seh\_memcpy\_ex} copies directly in user space with zero syscalls. If the host OS or game re-protects or frees a cached page in the interim, SEH catches \texttt{EXCEPTION\_GUARD\_PAGE} (evicting the slot and calling \texttt{rearm\_guard\_page()} via \texttt{VirtualProtect} to restore \texttt{PAGE\_GUARD}) or \texttt{EXCEPTION\_ACCESS\_VIOLATION} (evicting the slot) and returns \texttt{AccessDenied}. Writes never consult the read cache.
 
 \begin{algorithm}[t]
 \caption{VAD-Cached Safe Read with SEH Guard Re-Arming}
@@ -114,7 +123,7 @@ Algorithm~\ref{alg:vad_cache} presents our solution inside \texttt{LocalMemoryAc
     \RETURN \texttt{OutOfBounds}
 \ENDIF
 \STATE \textbf{shared\_lock} $M_{\text{cache}}$: search 16-slot ring for span $[b, e) \supseteq [a, a+n)$
-\IF{cache hit \AND \texttt{!span.touches\_code}}
+\IF{cache hit}
     \STATE $(ok, \text{exc}) \leftarrow \texttt{vsp\_seh\_memcpy\_ex}(out, a, n)$ \COMMENT{Pure-C SEH}
     \IF{$ok$} \RETURN \texttt{Ok} \ENDIF
     \STATE \textbf{unique\_lock} $M_{\text{cache}}$: evict slot $[b, e)$
@@ -124,7 +133,7 @@ Algorithm~\ref{alg:vad_cache} presents our solution inside \texttt{LocalMemoryAc
     \RETURN \texttt{AccessDenied}
 \ENDIF
 \STATE Validate $[a, a+n)$ via \texttt{VirtualQuery}; reject \texttt{PAGE\_GUARD} / \texttt{NOACCESS}
-\IF{valid \AND \texttt{!touches\_code}}
+\IF{valid}
     \STATE \textbf{unique\_lock} $M_{\text{cache}}$: insert contiguous span $[b, e)$
 \ENDIF
 \STATE \RETURN \texttt{vsp\_seh\_memcpy\_ex}($out, a, n$)
@@ -134,8 +143,8 @@ Algorithm~\ref{alg:vad_cache} presents our solution inside \texttt{LocalMemoryAc
 \textbf{Correctness, Concurrency, and Failure-Mode Boundaries:}
 Algorithm~\ref{alg:vad_cache} satisfies four explicit safety boundaries under concurrent host execution:
 (1)~\emph{Stale-span TOCTOU containment}: if the host frees or revokes read permission on a cached span between cache lookup and dereference, the pure-C SEH wrapper \texttt{vsp\_seh\_memcpy\_ex} traps \texttt{EXCEPTION\_ACCESS\_VIOLATION}, upgrades to a unique lock, evicts all overlapping slots, and returns \texttt{AccessDenied} with zero host crashes;
-(2)~\emph{\texttt{PAGE\_GUARD} re-arm window}: if a cached span is newly marked \texttt{PAGE\_GUARD} mid-frame, SEH traps \texttt{EXCEPTION\_GUARD\_PAGE}, evicts the slot, and immediately restores \texttt{PAGE\_GUARD} via \texttt{VirtualProtect}. A narrow race window exists between exception capture and re-arming if another host thread concurrently touches the exact same guard page; for this reason, executable/stack-adjacent writes never consult the read cache, and cache misses always reject \texttt{PAGE\_GUARD} prior to dereference;
-(3)~\emph{Capacity overflow degradation}: when an engine's working set exceeds 16 active spans, FIFO/ring eviction safely degrades to per-read \texttt{VirtualQuery} without compromising memory safety; and
+(2)~\emph{\texttt{PAGE\_GUARD} re-arm window}: if a cached span is newly marked \texttt{PAGE\_GUARD} mid-frame, SEH traps \texttt{EXCEPTION\_GUARD\_PAGE}, evicts the slot, and immediately restores \texttt{PAGE\_GUARD} via \texttt{VirtualProtect}. A race window remains between the kernel clearing the bit and the re-arm; Section~\ref{sec:eval:guard} measures it (20--80\% of consumed guards are missed by a concurrently probing host). Cache misses always reject \texttt{PAGE\_GUARD} before dereferencing, and writes never consult the read cache;
+(3)~\emph{Capacity overflow degradation}: when a probe cycles through more distinct regions than the 16 slots, ring replacement never hits (miss ratio 1.0 for 64 spans in Fig.~\ref{fig10:vq}a); every read then pays \texttt{VirtualQuery} plus a span insert under the unique lock, 17--21\% slower than uncached per-read validation (312.5 vs.\ 257.8\,ns p50 at 302 VADs). Safety is unaffected, and typical per-frame probes (pointer chains, $\le$16 objects) stay within capacity; and
 (4)~\emph{Negative-cache false-negative bound}: during the 100\,ms TTL of an \texttt{Invalid} slot, if the host immediately re-commits the same address range, reads conservatively return \texttt{AccessDenied} until TTL expiry (bounded false-negative window $\le 100$\,ms, trading transient read availability for strict elimination of syscall penetration).
 
 % =============================================================================
@@ -180,15 +189,38 @@ The frame callback and the unloader synchronize through a Dekker-style store--lo
 \end{algorithmic}
 \end{algorithm}
 
-\subsection{Fail-Closed Safety and Non-Destructive Invariants}
+\subsection{Observability Safety Contract}
 \label{sec:safety}
-Rather than treating ethical and operational boundaries as post-hoc disclaimers, Vespera enforces four verifiable safety invariants in code:
-\begin{enumerate}
-    \item \textbf{Fail-Closed Refusal-Stop:} Before injection, benchmark harnesses verify target process liveness and system graphics DLL provenance (\texttt{dxgi.dll}, \texttt{d3d12.dll}). If injection or \texttt{Present} hooking is refused by the OS or a protection layer, the harness immediately invokes clean unload, logs the raw Win32/hook error, and terminates with dedicated exit code~4 without retrying or attempting evasion.
-    \item \textbf{Non-Destructive Read-Only Contract:} Diagnostic probes (\texttt{ue5\_probe.dll}, \texttt{ue5\_dx11\_probe.lua}) never write to target memory or game directories; all memory writes in synchronization adapters bypass the read cache and require fresh \texttt{VirtualQuery} validation.
-    \item \textbf{Guard-Page and Dangling-Read Containment:} SEH fault containment re-arms consumed \texttt{PAGE\_GUARD} bits via \texttt{VirtualProtect}, while short-TTL (100\,ms) \texttt{Invalid} negative-cache slots and 3-failure probe circuit breaking bound both crash risk and syscall penetration when a host frees heap blocks mid-frame.
-    \item \textbf{Fail-Safe Keep-Mapped Teardown:} If quiescent draining cannot complete within 2,000\,ms, Step~7 aborts \texttt{FreeLibraryAndExitThread} and exits via \texttt{ExitThread(1)}, preferring a benign module leak over an unmapped-code host crash.
-\end{enumerate}
+Table~\ref{tab:contract} states what Vespera promises a host process. We separate two classes. A \emph{guaranteed} property is enforced by a deterministic mechanism and checked by tests on every build. A \emph{bounded} property cannot be guaranteed from user mode because it depends on a race the observer does not control; for these we report measured rates rather than claims.
+
+\begin{table}[t]
+\centering
+\caption{Observability Safety Contract}
+\label{tab:contract}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llll@{}}
+\toprule
+Property & Class & Mechanism & Evidence \\
+\midrule
+G1 Read containment & Guaranteed & SEH copy; \texttt{VirtualQuery} on miss & 0 crashes, 0 wrong values \\
+G2 Frame isolation & Guaranteed & SPSC \texttt{NetBridge} & Fig.~\ref{fig3:net} \\
+G3 No unmap under execution & Guaranteed & Handshake, \texttt{InFlightGuard}, keep-mapped & 138/138 unloads \\
+G4 Guard restored at quiescence & Guaranteed & Re-arm on \texttt{GUARD\_PAGE} & Catch2 concurrency test \\
+G5 Fail-closed attach & Guaranteed & Refusal-stop (exit code 4) & Harness \\
+\midrule
+B1 Host tripwire preserved & Bounded & Negative-cache TTL & Fig.~\ref{fig11:guard} \\
+B2 No spurious guard fault & Bounded & Re-arm only after own fault & Fig.~\ref{fig11:guard} \\
+B3 Read availability & Bounded & TTL $\le$ 100\,ms & Fig.~\ref{fig11:guard} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\textbf{Guaranteed properties.} (G1)~An observer read never crashes the host and never returns a value from memory that was unreadable at the time of the copy: cache misses are validated by \texttt{VirtualQuery}, and every copy runs under SEH, which converts a fault on a stale span into eviction plus \texttt{AccessDenied}. (G2)~Network I/O never runs on the hooked frame thread (Section~\ref{sec:net}). (G3)~Code is never unmapped while a thread executes it: the store--load handshake of Section~\ref{sec:lifecycle} drains frame callbacks, \texttt{InFlightGuard} drains detours, and if either fails to reach zero within 2,000\,ms the unloader exits via \texttt{ExitThread(1)} and leaves the module mapped, preferring a bounded leak to an unmapped-code crash. (G4)~Any guard page the observer consumes is re-armed before the read returns, so once observer reads stop, no guard is left consumed. (G5)~If injection or hooking is refused by the OS or a protection layer, the harness unloads, logs the raw error, and stops with exit code~4 without retrying. Diagnostic probes are additionally read-only, and all writes bypass the read cache and require fresh validation.
+
+\textbf{Lifecycle state machine.} The unload guarantees follow from four states. \textsc{Active}: hooks and adapters run. \textsc{Quiescing}: \texttt{shutdown\_requested} is set, new callbacks back out, hooks are disabled. \textsc{Drained}: frame-callback and detour counters are zero and the network thread has joined; only here are prologues restored and \texttt{FreeLibraryAndExitThread} called (\textsc{Unloaded}). \textsc{KeepMapped}: entered from \textsc{Quiescing} when the 2,000\,ms deadline expires; the module is never freed. There is no transition from \textsc{Quiescing} back to \textsc{Active}, and no path to \textsc{Unloaded} that bypasses \textsc{Drained}.
+
+\textbf{Why guard preservation is only bounded.} Reading a \texttt{PAGE\_GUARD} page clears the bit atomically in the kernel; user mode can only set it again afterwards. Between the two, a host thread touching its own page sees no fault (B1), and if the host meanwhile disarms the page itself, the observer's re-arm installs a guard the host no longer expects (B2). No user-mode observer that may touch guard pages can close this window. Vespera therefore minimizes how often it touches them: a cache miss rejects guarded pages before dereferencing, and a refused region is negative-cached for a TTL, during which reads are refused without touching it (B3 is the availability cost). Section~\ref{sec:eval:guard} measures all three.
 
 % =============================================================================
 \section{Experimental Evaluation}
@@ -208,14 +240,14 @@ Host CPU / RAM & Intel Core i7-13700HX (16C/24T), 16\,GiB RAM \\
 GPU / Driver & NVIDIA RTX 5070 Laptop GPU (Driver 32.0.16.2140) \\
 OS / Toolchain & Windows 11 (Build 26300), MSVC 2022 (\texttt{/O2 /std:c++20 /W4 /WX}) \\
 \midrule
-\textbf{Tier 1 (100\% Reproducible)} & 90 Catch2 tests (CI), \texttt{dummy\_game}, open-source Godot~4.3-stable \\
+\textbf{Tier 1 (100\% Reproducible)} & 91 Catch2 tests (CI), \texttt{dummy\_game}, open-source Godot~4.3-stable \\
 \textbf{Tier 2 (Commercial Retail)} & Unmodified \emph{Jusant} (UE5 DX12), \emph{DMC5} (RE Engine DX12), \emph{Silver Pines} (Unity~6) \\
 \bottomrule
 \end{tabular}%
 }
 \end{table}
 
-Table~\ref{tab:env} summarizes the testbed and separates fully artifact-reproducible workloads (Tier~1, executable by any reviewer via our repository and GitHub Actions Windows CI) from commercial retail binaries (Tier~2, archived with full CSVs in \texttt{results/}). All 90 Catch2 unit and integration tests pass 100\%. For multi-cycle Clean Unload experiments, we report sample means, standard deviations, and 95\% percentile bootstrap confidence intervals (2,000 resamples): \texttt{dummy\_game} ($n{=}50$: $104.4\pm15.9$\,ms, 95\% CI $[101.3, 109.7]$), Godot~4.3 ($n{=}20$: $103.4\pm10.3$\,ms, $[100.7, 108.3]$), \emph{Jusant} ($n{=}15$: $134.9\pm14.3$\,ms, $[128.4, 143.3]$), and \emph{Devil May Cry~5} ($n{=}53$: $127.8\pm18.7$\,ms, $[123.0, 133.1]$).
+Table~\ref{tab:env} summarizes the testbed and separates fully artifact-reproducible workloads (Tier~1, executable by any reviewer via our repository and GitHub Actions Windows CI) from commercial retail binaries (Tier~2, archived with full CSVs in \texttt{results/}). All 91 Catch2 unit and integration tests pass in both Release and Debug builds. For multi-cycle Clean Unload experiments, we report sample means, standard deviations, and 95\% percentile bootstrap confidence intervals (2,000 resamples): \texttt{dummy\_game} ($n{=}50$: $104.4\pm15.9$\,ms, 95\% CI $[101.3, 109.7]$), Godot~4.3 ($n{=}20$: $103.4\pm10.3$\,ms, $[100.7, 108.3]$), \emph{Jusant} ($n{=}15$: $134.9\pm14.3$\,ms, $[128.4, 143.3]$), and \emph{Devil May Cry~5} ($n{=}53$: $127.8\pm18.7$\,ms, $[123.0, 133.1]$).
 
 \subsection{Memory Probe \& VAD Cache Microbenchmarks}
 \begin{figure}[t]
@@ -226,6 +258,40 @@ Table~\ref{tab:env} summarizes the testbed and separates fully artifact-reproduc
 \end{figure}
 
 Figure~\ref{fig2:memory} summarizes M1/M5 microbenchmarks (\texttt{memory\_hook\_bench.csv}). \texttt{PatternScanner} reaches 9.14\,GiB/s (3.76$\times$ over scalar) on 24-byte wildcard signatures in 16\,MiB buffers and 7.65\,GiB/s (3.05$\times$) in 64\,MiB buffers. With VAD caching enabled, 4-level \texttt{PointerChain::resolve()} achieves 126.6\,ns p50 (539.1\,ns p99), and \texttt{MemoryWatcher::poll()} scales linearly from 159.4\,ns (1 watch) to 9.94\,$\mu$s (64 watches).
+
+\subsection{Concurrent Guard-Page Race}
+\label{sec:eval:guard}
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{../figures/fig11_guard_race.pdf}
+    \caption{Availability--safety trade-off under a concurrent guard-page race (\texttt{guard\_race\_stress.csv}, 4 readers, 5 runs each). Each point is one read strategy; lower is safer, further right returns data more often. (a) Readers spin without pause. (b) Readers issue 16-read bursts at a 300\,FPS cadence, the shape of a real per-frame probe.}
+    \label{fig11:guard}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Guard-Page Race: Missed Tripwires, Spurious Faults, Availability (\%, 4 Readers)}
+\label{tab:guard}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{Unpaced readers} & \multicolumn{3}{c}{300\,FPS bursts} \\
+Read strategy & Missed & Spurious & Avail. & Missed & Spurious & Avail. \\
+\midrule
+SEH only, no re-arm & 100.0 & 0 & 100.0 & 1.54 & 0 & 96.9 \\
+\texttt{VirtualQuery} per read + re-arm & 0.961 & 0.273 & 97.0 & 0.043 & 0.024 & 49.0 \\
+Region cache, TTL 0 & 46.5 & 17.7 & 73.4 & 0.812 & 0.453 & 73.9 \\
+Region cache, TTL 1\,ms & 0.145 & 0.037 & 0.153 & 0.077 & 0.04 & 6.83 \\
+Region cache, TTL 10\,ms & 0.142 & 0.051 & 0.175 & 0.079 & 0.042 & 7.23 \\
+Region cache, TTL 100\,ms (default) & 0.018 & 0.006 & 0.022 & 0.013 & 0.0072 & 1.19 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+To measure the bounded properties B1--B3, a host thread repeatedly arms \texttt{PAGE\_GUARD} on a page, waits a random 0--20\,$\mu$s, and touches the page itself, expecting exactly one guard fault; it then disarms the page, waits again, and touches it expecting none (\texttt{safe\_read\_stress}, Tier~1). Reader threads concurrently read the same page through one shared accessor. A missed fault in the armed phase is a lost tripwire (B1); a fault in the disarmed phase is spurious (B2). The schedule is adversarial: the host toggles the guard every $\sim$25\,$\mu$s, far more often than stack or allocator guards change. Across 125 runs, 6,100,000 host cycles, and 1,709,843,633 reader reads, no run crashed, raised an unexpected exception, or returned a wrong value (G1).
+
+Table~\ref{tab:guard} and Fig.~\ref{fig11:guard} show three results. First, re-arming is necessary but not sufficient: without it the host loses 100.0\% of tripwires, and with it 20--80\% of the guards a reader consumes are still missed, because the host often probes inside the window. Second, the dominant lever is therefore how often readers touch the page at all. A positive cache without negative caching (TTL~0) touches it on every stale hit and loses 46.5\% of tripwires when unpaced, worse than validating every read (0.961\%). The default 100\,ms TTL cuts losses to 0.018\% unpaced and 0.013\% at 300\,FPS, but under this toggling rate it refuses almost every read (availability 0.022\% and 1.19\%), because the page is guarded within every TTL window. Third, the knob is coarse. TTLs of 1\,ms and 10\,ms behave identically (0.145\% and 0.142\% missed, 6.83\% and 7.23\% available at 300\,FPS) because expiry is checked against \texttt{GetTickCount64}, whose $\sim$15.6\,ms tick is the effective minimum; any non-zero TTL therefore refuses most reads of a page toggled this often. Only per-read validation occupies the middle of the curve (49.0--97.0\% available, 0.043--0.961\% missed), at the per-read cost of Fig.~\ref{fig10:vq}. For pages a host rarely re-protects, the TTL costs nothing; for pages it toggles continuously, an observer must choose between reading them and leaving their tripwires intact. A sub-tick negative-cache clock is the obvious refinement.
 
 \subsection{Thread Isolation \& Transport Impairment}
 \begin{figure}[t]
@@ -361,7 +427,7 @@ Finally, we injected Vespera into two unmodified 64-bit Godot 4.3-stable instanc
     \label{fig8:ue5}
 \end{figure}
 
-We further validated Vespera on the unmodified commercial Unreal Engine~5 shipping binary \texttt{ASC-Win64-Shipping.exe} (\emph{Jusant}, 8,120.15\,MiB committed memory, 22,298 VAD regions, DirectX~12 at 105.6\,FPS). Leveraging the shared \texttt{dxgi.dll} \texttt{IDXGISwapChain::Present} implementation, \texttt{Dx11FrameHost} intercepted live UE5 DX12 frames with zero changes (Figure~\ref{fig8:ue5}): AVX2 scanned 104.06\,MiB of UE5 \texttt{.text} at 4.33\,GiB/s (5.96$\times$, 35,620 hits); the 16-slot VAD cache cut 22.3k-VAD read latency from 548.6\,ns p50 / 14.08\,$\mu$s mean / 204.6\,$\mu$s p99 to 32.1\,ns p50 (17.1$\times$ typical median gain), 33.0\,ns mean (427$\times$), and 43.4\,ns p99 (4,715$\times$, reflecting elimination of extreme kernel VAD tail spikes rather than typical median latency); per-frame overhead averaged 8.55\,$\mu$s (0.09\% of frame) in C++ (23.5--25.3\,$\mu$s p50 in Lua); and 15/15 alternating C++/Lua Clean Unload cycles completed with zero crashes.
+We further validated Vespera on the unmodified commercial Unreal Engine~5 shipping binary \texttt{ASC-Win64-Shipping.exe} (\emph{Jusant}, 8,120.15\,MiB committed memory, 22,298 VAD regions, DirectX~12 at 105.6\,FPS). Leveraging the shared \texttt{dxgi.dll} \texttt{IDXGISwapChain::Present} implementation, \texttt{Dx11FrameHost} intercepted live UE5 DX12 frames with zero changes (Figure~\ref{fig8:ue5}): AVX2 scanned 104.06\,MiB of UE5 \texttt{.text} at 4.33\,GiB/s (5.96$\times$, 35,620 hits); the 16-slot VAD cache cut 22.3k-VAD read latency from 548.6\,ns p50 / 14.08\,$\mu$s mean / 204.6\,$\mu$s p99 to 32.1\,ns p50 (17.1$\times$ typical median gain), 33.0\,ns mean (427$\times$), and 43.4\,ns p99 (4,715$\times$, reflecting elimination of extreme \texttt{VirtualQuery} tails when a probe lands early in a large resident arena, rather than typical median latency); per-frame overhead averaged 8.55\,$\mu$s (0.09\% of frame) in C++ (23.5--25.3\,$\mu$s p50 in Lua); and 15/15 alternating C++/Lua Clean Unload cycles completed with zero crashes.
 
 \subsection{Commercial RE Engine (DX12) \& Negative-Cache Mitigation: Devil May Cry 5}
 \begin{figure}[t]
@@ -395,7 +461,7 @@ To validate architectural transferability beyond native C++ injection, we refact
 Safe runtime code replacement has been extensively studied in DSU systems such as Ginseng~\cite{neamtiu2006ginseng}, Polus~\cite{chen2007polus}, Kitsune~\cite{hayden2012kitsune}, and Hicks et~al.~\cite{hicks2005dsu}, as well as rebootless OS kernel patching in Ksplice~\cite{arnold2009ksplice} and RCU-based quiescent-state reclamation~\cite{mckenney2001rcu}. These systems generally assume access to source code, compiler-inserted update points, or kernel control over scheduler quiescence. In contrast, Vespera operates on stripped, closed-source user-mode Windows binaries where third-party hooks (e.g., REFramework~\cite{reframework}) may share the same rendering detour chain; its Dekker-handshaked 7-step Clean Unload adapts quiescent-state draining with a fail-safe keep-mapped fallback when quiescence cannot be proven within a bounded timeout.
 
 \textbf{Dynamic Binary Instrumentation (DBI) and Lightweight Probing:}
-General-purpose DBI frameworks---including Pin~\cite{luk2005pin}, DynamoRIO~\cite{bruening2003dynamorio,bruening2012transparent}, Valgrind~\cite{nethercote2007valgrind}, and Dyninst~\cite{buck2000dyninst}---enable comprehensive instruction-level analysis, while production tracers like DTrace~\cite{cantrill2004dtrace} target kernel/OS observability. On Windows, Detours~\cite{hunt1999detours}, SafetyHook~\cite{safetyhook}, and Frida~\cite{frida} provide function-level interception. Prior DBI overhead studies highlight the cost of cross-runtime transitions and per-access metadata checks; Vespera specifically targets sustained 60--300\,FPS rendering loops, showing that eliminating per-read \texttt{VirtualQuery} VAD traversals while preserving Windows \texttt{PAGE\_GUARD} semantics~\cite{russinovich2017windows} yields about 2$\times$ lower per-frame cost than Frida's exception-guarded reads on equivalent 16-read workloads.
+General-purpose DBI frameworks---including Pin~\cite{luk2005pin}, DynamoRIO~\cite{bruening2003dynamorio,bruening2012transparent}, Valgrind~\cite{nethercote2007valgrind}, and Dyninst~\cite{buck2000dyninst}---enable comprehensive instruction-level analysis, while production tracers like DTrace~\cite{cantrill2004dtrace} target kernel/OS observability. On Windows, Detours~\cite{hunt1999detours}, SafetyHook~\cite{safetyhook}, and Frida~\cite{frida} provide function-level interception. Two recent systems address reliability of instrumentation itself: SAFER~\cite{priyadarshan2023safer} detects violated static-analysis assumptions in rewritten binaries at runtime and fails deterministically, and NOProbe~\cite{bushehri2026noprobe} makes multithreaded x86 code patching safe on Linux via \texttt{membarrier}-based synchronization. Neither concerns the lifecycle of an observer injected into a Windows process alongside third-party hooks, or the cost and side effects of validating reads into memory the observer does not own. Prior DBI overhead studies highlight the cost of cross-runtime transitions and per-access metadata checks; Vespera specifically targets sustained 60--300\,FPS rendering loops, showing that eliminating per-read \texttt{VirtualQuery} page-table walks while preserving Windows \texttt{PAGE\_GUARD} semantics~\cite{russinovich2017windows} yields about 2$\times$ lower per-frame cost than Frida's exception-guarded reads on equivalent 16-read workloads.
 
 \textbf{Game State Synchronization and Netcode:}
 Networked game architectures~\cite{glazer2015multiplayer,smed2006algorithms,claypool2006latency} rely on client-side prediction and lag compensation~\cite{bernier2001latency}, deterministic lockstep~\cite{bettner2001aoe}, optimistic rollback (e.g., GGPO~\cite{cannon2019ggpo}), or distributed simulation synchronization~\cite{fujimoto2000parallel}. All of these assume source-level integration into the simulation loop. Vespera addresses the black-box setting: pairing lock-free SPSC queues~\cite{lamport1983specifying} over ENet~\cite{enet} or Steamworks~\cite{steamworks} with an epoch-fenced~\cite{lamport1998parttime} external \texttt{SceneTransitionBarrier} to prevent deadlocks and stale-state overwrites when level transitions are observed only indirectly.
@@ -407,7 +473,7 @@ Managed plugin loaders such as BepInEx~\cite{bepinex} and engine-specific framew
 \section{Conclusion}
 % =============================================================================
 
-Vespera demonstrates that non-invasive multiplayer retrofitting for closed-source 3D games can be engineered as a reusable, crash-free C++20 runtime rather than disposable one-off hacks. By pairing a VAD-region read cache with SEH \texttt{PAGE\_GUARD} re-arming, short-TTL negative caching ($\approx 800\times$ fewer post-free \texttt{VirtualQuery} calls), and probe circuit breaking, lock-free SPSC transport isolation, an epoch-fenced scene barrier, and 7-step quiescent unloading, Vespera achieves sub-0.3\% frame overhead on live 300\,FPS Godot~4.3, 0.09\% on commercial UE5 DX12 (\emph{Jusant}, 427$\times$ VAD speedup), 0.20\% on commercial RE Engine DX12 (\emph{Devil May Cry~5}, 126$\times$ VAD speedup with REFramework co-resident), 138/138 crash-free hot-unload survival, and live-verified architectural transferability to commercial Unity~6 IL2CPP (\texttt{Silver Pines Coop} v1.0.0, 48/48 offline tests, 131/131 IL2CPP checks).
+Vespera treats runtime observation of unmodified 3D engines as a lifecycle-safety problem and makes its promises explicit: five properties are guaranteed by deterministic mechanisms and tests, and three are inherently racy in user mode and are therefore bounded and measured rather than claimed. Two findings support this design beyond the system itself. \texttt{VirtualQuery}-validated reads cost time proportional to the resident run after the queried address (219\,ns to 597\,$\mu$s), not to VAD count, so per-read validation has no useful worst case in engine heaps; and re-arming a consumed guard page still loses 20--80\% of concurrently probed tripwires, so reducing how often an observer touches guard pages matters more than repairing them. On the system side, Vespera sustains sub-0.3\% frame overhead on 300\,FPS Godot~4.3, 0.09\% on UE5 DX12 (\emph{Jusant}) and 0.20\% on RE Engine DX12 (\emph{Devil May Cry~5}), completes 138/138 live unload cycles without a host crash, and transfers to Unity~6 IL2CPP (\texttt{Silver Pines Coop} v1.0.0). Extending the contract to cross-process observers and quantifying B1--B3 on engine-native guard pages are the natural next steps.
 
 \bibliographystyle{IEEEtran}
 \bibliography{../refs}
