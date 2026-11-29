@@ -1,0 +1,24 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  build-and-test:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure (MSVC x64 Release)
+        run: cmake --preset msvc-x64-release -DVESPERA_ENABLE_STEAM=OFF
+
+      - name: Build
+        run: cmake --build --preset msvc-x64-release --parallel
+
+      - name: Test (Catch2)
+        run: ctest --preset msvc-x64-release --output-on-failure
