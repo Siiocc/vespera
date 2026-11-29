@@ -64,18 +64,16 @@ Beyond native C++ injection, Vespera's layer boundaries were validated on a comm
 
 ### Head-to-Head Baseline: Vespera vs. Frida 16.7.19
 
-Measured on identical 60 Hz `dummy_game_tick` hooks (median of 3 runs, [`results/frida_vs_vespera_frame.csv`](results/frida_vs_vespera_frame.csv) & [`results/frida_vs_vespera_lifecycle.csv`](results/frida_vs_vespera_lifecycle.csv)):
+Strictly equivalent 16× `uint32` read-only workload on identical 60 Hz `dummy_game_tick` hooks ($n=10$ independent runs each, [`results/frida_vs_vespera_equiv16.csv`](results/frida_vs_vespera_equiv16.csv), plus end-to-end & 20-cycle lifecycle CSVs):
 
-| Mode (`dummy_game_tick`, 60 Hz) | p50 (µs) | p95 (µs) | p99 (µs) | Mean (µs) | vs. Vespera C++ |
-|---|---:|---:|---:|---:|---:|
-| Uninjected baseline | 1.2 | 2.8 | 4.1 | 1.54 | — |
-| **Vespera C++** (safe reads + sync) | **13.8** | **31.5** | **56.6** | **16.24** | **1.0×** |
-| **Vespera Lua 5.4** (safe reads + sync) | **24.7** | **54.2** | **79.6** | **27.68** | 1.8× |
-| Frida 16.7.19 (`noop` empty hook) | 17.0 | 35.9 | 72.0 | 20.32 | 1.2× slower |
-| Frida 16.7.19 (`read16` unchecked) | 46.8 | 90.6 | 134.7 | 52.62 | **3.4× slower** |
-| Frida 16.7.19 (`saferead16` range-checked) | **1,422.7** | 1,831.0 | 2,125.8 | 1,473.22 | **103.1× slower** |
+| Strictly Equivalent Mode ($n=10$ runs) | p50 (µs) | 95% Bootstrap CI (µs) | p99 (µs) | vs. Vespera Lua | Mann-Whitney $U$ / Cliff's $\delta$ |
+|---|---:|---|---:|---:|---|
+| Uninjected baseline | 1.40 | `[1.20, 1.50]` | 4.25 | — | — |
+| **Vespera Lua** (16 safe reads, VAD cache + SEH) | **23.35** | **`[21.70, 26.00]`** | **72.10** | **1.00×** | — |
+| Frida 16.7.19 (`read16`, unchecked) | 50.60 | `[49.50, 53.71]` | 141.25 | **2.17× slower** | $U=0,\; p=1.83\times 10^{-4},\; \delta=+1.00$ |
+| Frida 16.7.19 (`saferead16`, range-checked) | **1,454.85** | **`[1,399.1, 1,507.1]`** | **2,770.30** | **62.31× slower** | $U=0,\; p=1.83\times 10^{-4},\; \delta=+1.00$ |
 
-In 20-cycle attach/detach stress, both achieved 20 / 20 target survival and 20 / 20 full module removal; Frida detaches faster (1.7 ms vs. Vespera's 227.4 ms including the 50 ms quiescent grace window and network-thread join), whereas Vespera delivers **3.4×–103× lower per-frame hot-path latency**.
+In full end-to-end runs (`frida_vs_vespera_frame.csv`), Vespera's C++ adapter (13.8 µs p50) also outperforms Frida's empty `noop` hook (17.0 µs). In 20-cycle attach/detach stress (`frida_vs_vespera_lifecycle.csv`), both achieved 20 / 20 survival and module removal; note that teardown semantics differ—Frida detaches a JS session in 1.7 ms without draining background transport threads or a 50 ms quiescent grace barrier, whereas Vespera's 7-step Clean Unload (227.4 ms) trades one-time teardown time for deterministic unload safety and **2.2×–62.3×** lower per-frame hot-path latency.
 
 ## Architecture
 

@@ -131,6 +131,13 @@ Algorithm~\ref{alg:vad_cache} presents our solution inside \texttt{LocalMemoryAc
 \end{algorithmic}
 \end{algorithm}
 
+\textbf{Correctness, Concurrency, and Failure-Mode Boundaries:}
+Algorithm~\ref{alg:vad_cache} satisfies four explicit safety boundaries under concurrent host execution:
+(1)~\emph{Stale-span TOCTOU containment}: if the host frees or revokes read permission on a cached span between cache lookup and dereference, the pure-C SEH wrapper \texttt{vsp\_seh\_memcpy\_ex} traps \texttt{EXCEPTION\_ACCESS\_VIOLATION}, upgrades to a unique lock, evicts all overlapping slots, and returns \texttt{AccessDenied} with zero host crashes;
+(2)~\emph{\texttt{PAGE\_GUARD} re-arm window}: if a cached span is newly marked \texttt{PAGE\_GUARD} mid-frame, SEH traps \texttt{EXCEPTION\_GUARD\_PAGE}, evicts the slot, and immediately restores \texttt{PAGE\_GUARD} via \texttt{VirtualProtect}. A narrow race window exists between exception capture and re-arming if another host thread concurrently touches the exact same guard page; for this reason, executable/stack-adjacent writes never consult the read cache, and cache misses always reject \texttt{PAGE\_GUARD} prior to dereference;
+(3)~\emph{Capacity overflow degradation}: when an engine's working set exceeds 16 active spans, FIFO/ring eviction safely degrades to per-read \texttt{VirtualQuery} without compromising memory safety; and
+(4)~\emph{Negative-cache false-negative bound}: during the 100\,ms TTL of an \texttt{Invalid} slot, if the host immediately re-commits the same address range, reads conservatively return \texttt{AccessDenied} until TTL expiry (bounded false-negative window $\le 100$\,ms, trading transient read availability for strict elimination of syscall penetration).
+
 % =============================================================================
 \section{Thread-Isolated Networking and Scene Barrier}
 \label{sec:net}
@@ -288,25 +295,23 @@ Table~\ref{tab:adapter} and Figure~\ref{fig5:e2e} (\texttt{e2e\_frame\_overhead.
 
 \begin{table}[t]
 \centering
-\caption{Head-to-Head Baseline: Vespera vs.\ Frida 16.7.19 (\texttt{dummy\_game\_tick}, 60\,Hz, Median of 3 Runs)}
+\caption{Apple-to-Apple 16$\times$\texttt{u32} Read-Only Comparison: Vespera vs.\ Frida 16.7.19 (\texttt{dummy\_game\_tick}, 60\,Hz, $n{=}10$ Runs Each)}
 \label{tab:frida}
 \resizebox{\columnwidth}{!}{%
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
-Instrumentation Mode & p50 ($\mu$s) & p95 ($\mu$s) & p99 ($\mu$s) & Mean ($\mu$s) \\
+Strictly Equivalent Mode ($n{=}10$) & p50 ($\mu$s) & 95\% CI ($\mu$s) & p99 ($\mu$s) & Ratio ($p$, $\delta$) \\
 \midrule
-Uninjected baseline & 1.2 & 2.8 & 4.1 & 1.54 \\
-\textbf{Vespera C++} (safe reads + sync) & \textbf{13.8} & \textbf{31.5} & \textbf{56.6} & \textbf{16.24} \\
-\textbf{Vespera Lua~5.4} (safe reads + sync) & \textbf{24.7} & \textbf{54.2} & \textbf{79.6} & \textbf{27.68} \\
-Frida 16.7.19 (\texttt{noop} empty hook) & 17.0 & 35.9 & 72.0 & 20.32 \\
-Frida 16.7.19 (\texttt{read16} unchecked) & 46.8 & 90.6 & 134.7 & 52.62 \\
-Frida 16.7.19 (\texttt{saferead16} range-checked) & 1,422.7 & 1,831.0 & 2,125.8 & 1,473.22 \\
+Uninjected baseline & 1.40 & [1.20, 1.50] & 4.25 & --- \\
+\textbf{Vespera Lua} (16 safe reads) & \textbf{23.35} & \textbf{[21.70, 26.00]} & \textbf{72.10} & \textbf{1.00$\times$} \\
+Frida 16.7.19 (16 unchecked reads) & 50.60 & [49.50, 53.71] & 141.25 & 2.17$\times$ ($1.8{\times}10^{-4}$, $+1.0$) \\
+Frida 16.7.19 (16 range-checked) & 1,454.85 & [1,399.1, 1,507.1] & 2,770.30 & \textbf{62.31$\times$} ($1.8{\times}10^{-4}$, $+1.0$) \\
 \bottomrule
 \end{tabular}%
 }
 \end{table}
 
-\textbf{Head-to-Head Comparison with Frida 16.7.19:} To establish an external DBI baseline on identical hooks, we attached Frida~16.7.19 (\texttt{Interceptor.attach}) to the exact same \texttt{dummy\_game\_tick} export across 3 independent 60\,Hz runs (\texttt{frida\_vs\_vespera\_frame.csv}, Table~\ref{tab:frida}). Vespera's full C++ pipeline (13.8\,$\mu$s p50) outperforms even Frida's empty \texttt{noop} hook (17.0\,$\mu$s), is \textbf{3.4$\times$ faster} than Frida's unchecked 16-read JS probe (46.8\,$\mu$s; Lua is 1.9$\times$ faster), and is \textbf{103.1$\times$ faster} than Frida with per-read range protection validation (\texttt{Process.findRangeByAddress}, 1,422.7\,$\mu$s p50---42.7\% of a 300\,FPS frame). In a 20-cycle attach/detach stress test (\texttt{frida\_vs\_vespera\_lifecycle.csv}), both achieved 20/20 target survival and 20/20 full module removal; Frida detached faster (1.7\,ms vs.\ Vespera's 227.4\,ms, which includes its 50\,ms quiescent grace period and network-thread join), highlighting a clear trade-off between interactive ad-hoc probing (Frida) and sustained low-jitter frame-loop instrumentation (Vespera).
+\textbf{Head-to-Head Comparison with Frida 16.7.19:} To establish an external DBI baseline under a strictly equivalent read-only workload (both scripting layers reading 16 identical \texttt{uint32} addresses per \texttt{dummy\_game\_tick} call, $n{=}10$ independent 60\,Hz processes, \texttt{frida\_vs\_vespera\_equiv16.csv}, Table~\ref{tab:frida}), Vespera's Lua safe-read probe (23.35\,$\mu$s p50, 95\% CI $[21.70, 26.00]$) is \textbf{2.17$\times$ faster} than Frida's unchecked raw 16-read JS probe (50.60\,$\mu$s) and \textbf{62.31$\times$ faster} than Frida with per-read range validation (\texttt{Process.findRangeByAddress}, 1,454.85\,$\mu$s p50---43.7\% of a 300\,FPS frame); both comparisons yield Mann-Whitney $U{=}0$, $p{=}1.83{\times}10^{-4}$, and Cliff's $\delta{=}+1.00$ (zero distribution overlap). Under full end-to-end workloads (\texttt{frida\_vs\_vespera\_frame.csv}), Vespera's C++ adapter (13.8\,$\mu$s p50) even outperforms Frida's empty \texttt{noop} hook (17.0\,$\mu$s). In a 20-cycle attach/detach test (\texttt{frida\_vs\_vespera\_lifecycle.csv}), both achieved 20/20 target survival and 20/20 module removal. Importantly, their teardown semantics differ: Frida's \texttt{script.unload()/detach()} (1.7\,ms p50) tears down a JS session without synchronizing background transport threads or a quiescent grace barrier, whereas Vespera's 7-step Clean Unload (227.4\,ms p50) explicitly enforces a 50\,ms quiescent grace margin, \texttt{InFlightGuard} draining, network-thread join, and fail-safe keep-mapped fallback---trading one-time teardown latency for deterministic unload safety and sustained 2.2$\times$--62.3$\times$ lower frame-loop overhead.
 
 \subsection{Live Godot 4.3-stable Validation \& VAD Cache Ablation}
 \begin{figure}[t]
@@ -352,7 +357,7 @@ Finally, we injected Vespera into two unmodified 64-bit \textbf{Godot 4.3-stable
     \label{fig8:ue5}
 \end{figure}
 
-We further validated Vespera on the unmodified commercial \textbf{Unreal Engine~5} shipping binary \texttt{ASC-Win64-Shipping.exe} (\emph{Jusant}, 8,120.15\,MiB committed memory, 22,298 VAD regions, DirectX~12 at 105.6\,FPS). Leveraging the shared \texttt{dxgi.dll} \texttt{IDXGISwapChain::Present} implementation, \texttt{Dx11FrameHost} intercepted live UE5 DX12 frames with zero changes (Figure~\ref{fig8:ue5}): AVX2 scanned 104.06\,MiB of UE5 \texttt{.text} at 4.33\,GiB/s (\textbf{5.96$\times$}, 35,620 hits); the 16-slot VAD cache cut 22.3k-VAD read latency from 204.6\,$\mu$s p99 / 14.08\,$\mu$s mean to \textbf{43.4\,ns p99 (4,715$\times$)} / \textbf{33.0\,ns mean (427$\times$)}; per-frame overhead averaged \textbf{8.55\,$\mu$s (0.09\% of frame)} in C++ (23.5--25.3\,$\mu$s p50 in Lua); and \textbf{15/15 alternating C++/Lua Clean Unload cycles} completed with zero crashes.
+We further validated Vespera on the unmodified commercial \textbf{Unreal Engine~5} shipping binary \texttt{ASC-Win64-Shipping.exe} (\emph{Jusant}, 8,120.15\,MiB committed memory, 22,298 VAD regions, DirectX~12 at 105.6\,FPS). Leveraging the shared \texttt{dxgi.dll} \texttt{IDXGISwapChain::Present} implementation, \texttt{Dx11FrameHost} intercepted live UE5 DX12 frames with zero changes (Figure~\ref{fig8:ue5}): AVX2 scanned 104.06\,MiB of UE5 \texttt{.text} at 4.33\,GiB/s (\textbf{5.96$\times$}, 35,620 hits); the 16-slot VAD cache cut 22.3k-VAD read latency from 548.6\,ns p50 / 14.08\,$\mu$s mean / 204.6\,$\mu$s p99 to \textbf{32.1\,ns p50 (17.1$\times$ typical median gain)}, \textbf{33.0\,ns mean (427$\times$)}, and \textbf{43.4\,ns p99 (4,715$\times$, reflecting elimination of extreme kernel VAD tail spikes rather than typical median latency)}; per-frame overhead averaged \textbf{8.55\,$\mu$s (0.09\% of frame)} in C++ (23.5--25.3\,$\mu$s p50 in Lua); and \textbf{15/15 alternating C++/Lua Clean Unload cycles} completed with zero crashes.
 
 \subsection{Commercial RE Engine (DX12) \& Negative-Cache Mitigation: Devil May Cry 5}
 \begin{figure}[t]
