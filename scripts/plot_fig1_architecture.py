@@ -164,11 +164,10 @@ def main() -> None:
 
     # --- Bottom Validation Banner ---
     box(ax, 0.15, 0.16, 16.30, 0.96,
-        "Cross-Engine Validation Targets & Paper 1 -> Paper 2 Research Continuity",
-        "Native Win32 C++ (dummy_game: 120 LoC C++ / 68 LoC Lua, 50/50 unloads)   |   "
-        "Unmodified Godot 4.3 OpenGL 3.3 (Paper 1 5-lvl chain + 68 LoC Lua, 0.26% frame, 20/20 unloads)\n"
-        "Commercial Unity 6 IL2CPP (Silver Pines Coop v1.0.0: Vespera-layered C# refactor, 48/48 offline tests, 131/131 compat, live verified)",
-        fc="#F8FAFC", ec="#475569", lw=0.9, title_size=8.3, sub_size=6.6, title_y=0.90, sub_y=0.45)
+        "Cross-Engine Validation Targets (Native Win32 + Godot 4.3 OpenGL + UE5 DX12 + Unity 6 IL2CPP)",
+        "dummy_game (Win32 C++: 120/68 LoC, 50/50 unloads)  |  Godot 4.3 (OpenGL 3.3: Paper 1 5-lvl chain, 0.26% frame, 20/20 unloads)\n"
+        "Jusant (Commercial UE5 DX12: 8.1 GiB/22.3k VADs, 427x mean / 4,714x p99 cache, 0.09% frame, 15/15 unloads)  |  Silver Pines v1.0.0 (Unity 6: 48/48 tests, live OK)",
+        fc="#F8FAFC", ec="#475569", lw=0.9, title_size=8.1, sub_size=6.35, title_y=0.90, sub_y=0.45)
 
     # --- Left gutter arrows (x = 3.80 .. 5.02) ---
     arrow(ax, 3.81, 6.36, 5.02, 6.36, "init /\nunload", color=C["red"], lsize=6.3, lx=4.41, ly=6.36)

@@ -74,7 +74,7 @@ We present \textbf{Vespera}, an open-source Windows x64 C++20 runtime engine (\u
 
 \begin{figure*}[t]
     \centering
-    \includegraphics[width=\textwidth]{../figures/fig1_architecture.pdf}
+    \includegraphics[width=0.92\textwidth]{../figures/fig1_architecture.pdf}
     \caption{Vespera system architecture. The Game Thread executes non-blocking frame hooks, memory probes, adapter logic, and \texttt{StateSyncBus} updates; the lock-free \texttt{NetBridge} SPSC rings isolate it from asynchronous \texttt{ITransport} polling on the Network Thread. \texttt{RuntimeContext} orchestrates 7-step quiescent Clean Unload.}
     \label{fig1:arch}
 \end{figure*}
@@ -192,7 +192,7 @@ Figure~\ref{fig2:memory} summarizes M1/M5 microbenchmarks (\texttt{memory\_hook\
 \subsection{Thread Isolation \& Transport Impairment}
 \begin{figure}[t]
     \centering
-    \includegraphics[width=\columnwidth]{../figures/fig3_net_bridge_impairment.pdf}
+    \includegraphics[width=0.90\columnwidth]{../figures/fig3_net_bridge_impairment.pdf}
     \caption{(a) Game-thread frame cost: direct ENet I/O vs.\ lock-free \texttt{NetBridge}. (b) Reliable vs.\ unreliable delivery and RTT under simulated packet loss and delay.}
     \label{fig3:net}
 \end{figure}
@@ -202,7 +202,7 @@ As shown in Figure~\ref{fig3:net} (\texttt{bridge\_isolation.csv}, \texttt{trans
 \subsection{Epoch-Fenced SceneTransitionBarrier}
 \begin{figure}[t]
     \centering
-    \includegraphics[width=\columnwidth]{../figures/fig4_scene_barrier.pdf}
+    \includegraphics[width=0.90\columnwidth]{../figures/fig4_scene_barrier.pdf}
     \caption{3-node \texttt{SceneTransitionBarrier} convergence latency across 6 fault scenarios (50 trials each; 0 deadlocks across 300 trials).}
     \label{fig4:barrier}
 \end{figure}
@@ -232,7 +232,7 @@ Figure~\ref{fig4:barrier} and Table~\ref{tab:barrier} (\texttt{scene\_barrier\_e
 \subsection{Dual Adapters, Case Study, and Hot-Unload Stress}
 \begin{figure}[t]
     \centering
-    \includegraphics[width=\columnwidth]{../figures/fig5_adapter_e2e_unload.pdf}
+    \includegraphics[width=0.90\columnwidth]{../figures/fig5_adapter_e2e_unload.pdf}
     \caption{(a) Live 60\,Hz frame cost and adapter LoC (baseline vs.\ C++ DLL vs.\ Lua). (b) 50-cycle alternating C++/Lua inject and Clean Unload times.}
     \label{fig5:e2e}
 \end{figure}
@@ -260,14 +260,14 @@ Table~\ref{tab:adapter} and Figure~\ref{fig5:e2e} (\texttt{e2e\_frame\_overhead.
 \subsection{Live Godot 4.3-stable Validation \& VAD Cache Ablation}
 \begin{figure}[t]
     \centering
-    \includegraphics[width=\columnwidth]{../figures/fig6_godot4_real_engine.pdf}
+    \includegraphics[width=0.84\columnwidth]{../figures/fig6_godot4_real_engine.pdf}
     \caption{Live 300\,FPS Godot 4.3-stable validation: (a) 10-step 3D coordinate sync (0.0000 error); (b) Host-to-client sync latency (1.6--3.2\,ms); (c) 20/20 Clean Unload survival.}
     \label{fig6:godot}
 \end{figure}
 
 \begin{figure}[t]
     \centering
-    \includegraphics[width=\columnwidth]{../figures/fig7_vad_cache_ablation.pdf}
+    \includegraphics[width=0.84\columnwidth]{../figures/fig7_vad_cache_ablation.pdf}
     \caption{VAD-region read cache ablation: (a) 10.1$\times$--14.8$\times$ microbenchmark speedup; (b) 8.3$\times$ p50 / 7.2$\times$ mean callback speedup on live Godot 4.3.}
     \label{fig7:vad}
 \end{figure}
@@ -293,6 +293,16 @@ Godot 4.3 Frame budget (300\,FPS) & 1.95\% & \textbf{0.26\%} & \textbf{7.4$\time
 
 Finally, we injected Vespera into two unmodified 64-bit \textbf{Godot 4.3-stable} instances running a 3D scene at $\sim$300\,FPS via \texttt{OpenGlFrameHost} (\texttt{wglSwapBuffers}) and a 68-LoC \texttt{godot4\_coop.lua} script using the 5-level \texttt{Node3D} pointer chains recovered by \texttt{mem-pointer-lab}~\cite{li2026mempointerlab}. As shown in Figure~\ref{fig6:godot} (\texttt{godot4\_e2e\_eval.csv}, \texttt{godot4\_clean\_unload.csv}), all 10 trajectory steps synchronize with \textbf{0.0000} absolute error at 1.6--3.2\,ms host-to-client latency, and all \textbf{20/20} inject/unload cycles leave Godot alive and rendering. Figure~\ref{fig7:vad} and Table~\ref{tab:vad} quantify the impact of our VAD-region read cache: host callback overhead drops from 65.7\,$\mu$s (1.95\% frame budget) to \textbf{9.12\,$\mu$s} (\textbf{0.26\%} frame budget), matching the client's 0.27\% budget while preserving \texttt{PAGE\_GUARD} semantics.
 
+\subsection{Commercial UE5 (DX12) Validation: Jusant}
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.84\columnwidth]{../figures/fig8_ue5_dx12.pdf}
+    \caption{Live commercial UE5 DX12 (\emph{Jusant}, 8.1\,GiB, 22,298 VADs, 105.6\,FPS): (a) 5.96$\times$ AVX2 \texttt{.text} scan; (b) 427$\times$ mean / 4,715$\times$ p99 VAD-cache speedup; (c) 15/15 crash-free Clean Unloads.}
+    \label{fig8:ue5}
+\end{figure}
+
+We further validated Vespera on the unmodified commercial \textbf{Unreal Engine~5} shipping binary \texttt{ASC-Win64-Shipping.exe} (\emph{Jusant}, 8,120.15\,MiB committed memory, 22,298 VAD regions, DirectX~12 at 105.6\,FPS). Leveraging the shared \texttt{dxgi.dll} \texttt{IDXGISwapChain::Present} implementation, \texttt{Dx11FrameHost} intercepted live UE5 DX12 frames with zero changes (Figure~\ref{fig8:ue5}): AVX2 scanned 104.06\,MiB of UE5 \texttt{.text} at 4.33\,GiB/s (\textbf{5.96$\times$}, 35,620 hits); the 16-slot VAD cache cut 22.3k-VAD read latency from 204.6\,$\mu$s p99 / 14.08\,$\mu$s mean to \textbf{43.4\,ns p99 (4,715$\times$)} / \textbf{33.0\,ns mean (427$\times$)}; per-frame overhead averaged \textbf{8.55\,$\mu$s (0.09\% of frame)} in C++ (23.5--25.3\,$\mu$s p50 in Lua); and \textbf{15/15 alternating C++/Lua Clean Unload cycles} completed with zero crashes (85/85 combined across all targets).
+
 \subsection{Industrial Transferability: Silver Pines Coop v1.0.0 (Unity 6 IL2CPP)}
 
 To validate architectural transferability beyond native C++ injection, we refactored our production Unity~6000.3.15f1 IL2CPP cooperative mod (\texttt{Silver Pines Coop}~\cite{silverpinescoop}, Steam AppID~2333000) into \textbf{v1.0.0} directly along Vespera's layer boundaries. Replacing the 1,137-LoC monolithic \texttt{SteamNetManager} and 100-LoC \texttt{LocalLink} with a 793-LoC pure .NET \texttt{Net/Core} library (\texttt{ITransport}, lock-free \texttt{SpscQueue}, dual-mode \texttt{NetBridge}, \texttt{CoopSession}), three pluggable transports (\texttt{SteamLobbyTransport}, \texttt{LocalUdpTransport}, \texttt{LoopbackTransport}), and a 63-LoC \texttt{CoopHost} MonoBehaviour preserved \textbf{byte-identical Protocol~6 wire compatibility}, unlocked \textbf{48/48 offline .NET unit tests} (13 \texttt{NetCoreHarness} + 35 \texttt{SaveSyncHarness}), passed \textbf{131/131} IL2CPP metadata compatibility checks, and passed \textbf{live dual-instance verification} on Steam build \texttt{26489514} with zero runtime errors (network-thread UDP bridging, room synchronization, bidirectional teleportation, 81,573-character full save-progress transfer with level reload, and clean disconnect).
@@ -307,9 +317,8 @@ General-purpose dynamic binary instrumentation frameworks such as Pin~\cite{luk2
 \section{Conclusion}
 % =============================================================================
 
-Vespera demonstrates that non-invasive multiplayer retrofitting for closed-source 3D games can be engineered as a reusable, crash-free C++20 runtime rather than disposable one-off hacks. By pairing a VAD-region read cache with SEH \texttt{PAGE\_GUARD} re-arming, lock-free SPSC transport isolation, an epoch-fenced scene barrier, and 7-step quiescent unloading, Vespera achieves sub-0.3\% frame overhead on live 300\,FPS Godot~4.3 with 100\% hot-unload survival.
+Vespera demonstrates that non-invasive multiplayer retrofitting for closed-source 3D games can be engineered as a reusable, crash-free C++20 runtime rather than disposable one-off hacks. By pairing a VAD-region read cache with SEH \texttt{PAGE\_GUARD} re-arming, lock-free SPSC transport isolation, an epoch-fenced scene barrier, and 7-step quiescent unloading, Vespera achieves sub-0.3\% frame overhead on live 300\,FPS Godot~4.3, 0.09\% frame overhead with a 427$\times$ VAD-cache speedup on commercial UE5 DX12 (\emph{Jusant}), and 85/85 crash-free hot-unload survival.
 
-\balance
 \bibliographystyle{IEEEtran}
 \bibliography{../refs}
 

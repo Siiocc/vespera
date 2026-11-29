@@ -10,6 +10,8 @@
 #include <windows.h>
 
 #include <d3d11.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
 #include <dxgi.h>
 
 #include "vespera/core/runtime.hpp"
@@ -609,4 +611,170 @@ TEST_CASE("RuntimeContext start failure tears everything down and leaves the tar
     ok_rt->reset();
     vsp_target_tick();
     CHECK(vsp_target_tick_calls() == before + 2);
+}
+
+// ---- M6: ue5_probe adapter (read-only UE5 probe) --------------------------------
+
+namespace {
+
+RuntimeFactories warp_dx11_factories() {
+    RuntimeFactories f = test_factories();
+    f.make_frame_host = [](const RuntimeConfig&, memory::IMemoryAccessor&,
+                           Logger& logger) -> Result<std::unique_ptr<hook::IFrameLoopHost>> {
+        return std::unique_ptr<hook::IFrameLoopHost>(
+            std::make_unique<hook::Dx11FrameHost>(hook::Dx11FrameHostConfig{true}, &logger));
+    };
+    return f;
+}
+
+std::string dx11_ini(const fs::path& dir, const std::string& script_line) {
+    return "[net]\nbackend = enet\nrole = host\nbind_address = 127.0.0.1\nport = 0\n"
+           "[hook]\nhook_mode = dx11\n"
+           "[script]\n" + script_line + "\n"
+           "[runtime]\nlog_file = " + (dir / "runtime_{pid}.log").string() + "\nenable_hotkey = false\n";
+}
+
+struct ScopedEnv {
+    std::wstring name;
+    ScopedEnv(const wchar_t* n, const std::wstring& v) : name(n) { ::SetEnvironmentVariableW(n, v.c_str()); }
+    ~ScopedEnv() { ::SetEnvironmentVariableW(name.c_str(), nullptr); }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
+} // namespace
+
+TEST_CASE("ue5_probe.dll profiles the process, scans, ablates the read cache and probes Present read-only",
+          "[runtime][ue5]") {
+    WarpSwapChain warp;
+    REQUIRE(warp.ok());
+    const fs::path dir = temp_dir("ue5_probe");
+    const fs::path csv = dir / "ue5_probe.csv";
+    ScopedEnv env(L"VESPERA_UE5_PROBE_CSV", csv.wstring());
+    auto cfg = parse_runtime_config(dx11_ini(dir, "plugin_dll = " + fs::path(VESPERA_UE5_PROBE_DLL).string()), dir);
+    REQUIRE(cfg);
+    auto created = RuntimeContext::create(std::move(*cfg), warp_dx11_factories());
+    REQUIRE(created);
+    std::unique_ptr<RuntimeContext> runtime = std::move(*created);
+
+    // Present frames while the worker measures; the worker writes the CSV when done.
+    bool measured = false;
+    for (int i = 0; i < 6000 && !measured; ++i) {
+        warp.swap->Present(0, 0);
+        if (i % 20 == 0) measured = contains(read_file(csv), "read_cache,cached_16slot");
+    }
+    CHECK(measured);
+    for (int i = 0; i < 30; ++i) warp.swap->Present(0, 0);
+
+    REQUIRE(runtime->shutdown());
+    const fs::path log_path = runtime->config().log_file;
+    runtime.reset();
+    warp.swap->Present(0, 0); // unhooked; still presents
+
+    const std::string out = read_file(csv);
+    for (const char* row : {"process,vad_region_count", "process,committed_mib", "process,image_mib", "scan,x64_prologue,scalar",
+                            "scan,x64_prologue,sse2", "scan,x64_prologue,avx2", "read_cache,uncached_virtualquery",
+                            "read_cache,speedup_p50", "frame,native_device_pct,,,,,,,,,,,100.000", "frame,probe_16_reads",
+                            "frame,measurements,,,,,,,,,,,1,complete"}) {
+        INFO(row);
+        CHECK(contains(out, row));
+    }
+    CHECK(contains(out, "consistent=1"));
+    CHECK_FALSE(contains(out, "consistent=0"));
+    CHECK(contains(out, "failed=0 cache_hits=2000"));
+    const std::string log = read_file(log_path);
+    CHECK(contains(log, "ue5_probe attached"));
+    CHECK(contains(log, "ue5_probe measurements complete"));
+    CHECK(contains(log, "ue5_probe detached"));
+    CHECK(contains(log, "[unload 5/7] quiescent=true"));
+    CHECK(contains(log, "active hooks=0"));
+}
+
+TEST_CASE("ue5_dx11_probe.lua runs its read-only Present probe and unloads", "[runtime][ue5]") {
+    WarpSwapChain warp;
+    REQUIRE(warp.ok());
+    const fs::path dir = temp_dir("ue5_lua");
+    const fs::path script = fs::path(VESPERA_PLUGINS_SOURCE_DIR) / "ue5_probe" / "ue5_dx11_probe.lua";
+    auto cfg = parse_runtime_config(dx11_ini(dir, "lua_script = " + script.string()), dir);
+    REQUIRE(cfg);
+    auto created = RuntimeContext::create(std::move(*cfg), warp_dx11_factories());
+    REQUIRE(created);
+    std::unique_ptr<RuntimeContext> runtime = std::move(*created);
+    for (int i = 0; i < 310; ++i) warp.swap->Present(0, 0);
+    CHECK(runtime->frame_stats().frames == 310);
+    REQUIRE(runtime->shutdown());
+    const fs::path log_path = runtime->config().log_file;
+    runtime.reset();
+    const std::string log = read_file(log_path);
+    CHECK(contains(log, "ue5_dx11_probe lua attached"));
+    CHECK(contains(log, "ue5_dx11_probe lua frames=300"));
+    CHECK(contains(log, "failures=0"));
+    CHECK_FALSE(contains(log, "script error"));
+}
+
+// ---- M6: DX12 frames through the shared DXGI Present ------------------------------
+
+TEST_CASE("Dx11FrameHost's DXGI Present hook also delivers frames from a D3D12 swap chain", "[runtime][dx12]") {
+    // WARP D3D12 device + command queue + flip-model swap chain (what UE5's D3D12 RHI creates).
+    IDXGIFactory4* factory = nullptr;
+    REQUIRE(SUCCEEDED(::CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))));
+    IDXGIAdapter* warp_adapter = nullptr;
+    ID3D12Device* device = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    IDXGISwapChain1* swap = nullptr;
+    const std::wstring cls = L"VesperaTestD3D12_" + std::to_wstring(::GetCurrentProcessId());
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.lpszClassName = cls.c_str();
+    ::RegisterClassExW(&wc);
+    HWND hwnd = ::CreateWindowExW(0, cls.c_str(), L"d3d12", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr,
+                                  wc.hInstance, nullptr);
+    REQUIRE(hwnd != nullptr);
+    bool ready = SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp_adapter))) &&
+                 SUCCEEDED(::D3D12CreateDevice(warp_adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+    if (ready) {
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ready = SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)));
+    }
+    if (ready) {
+        DXGI_SWAP_CHAIN_DESC1 d{};
+        d.Width = 64;
+        d.Height = 64;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        d.BufferCount = 2;
+        d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        ready = SUCCEEDED(factory->CreateSwapChainForHwnd(queue, hwnd, &d, nullptr, nullptr, &swap));
+    }
+    REQUIRE(ready);
+
+    {
+        hook::HookManager hooks;
+        hook::Dx11FrameHost host(hook::Dx11FrameHostConfig{true});
+        uint64_t calls = 0;
+        uint64_t with_device = 0;
+        REQUIRE(host.attach(hooks, [&](const hook::FrameContext& f) {
+            ++calls;
+            if (f.native_device != nullptr) ++with_device;
+        }));
+        for (int i = 0; i < 12; ++i) CHECK(SUCCEEDED(swap->Present(0, 0)));
+        CHECK(calls == 12);
+        CHECK(with_device == 0); // a D3D12 swap chain has no ID3D11Device
+        host.detach();
+        CHECK(hooks.active_hook_count() == 0);
+        CHECK(SUCCEEDED(swap->Present(0, 0))); // unhooked, still presents
+        CHECK(calls == 12);
+    }
+
+    swap->Release();
+    queue->Release();
+    device->Release();
+    warp_adapter->Release();
+    factory->Release();
+    ::DestroyWindow(hwnd);
+    ::UnregisterClassW(cls.c_str(), ::GetModuleHandleW(nullptr));
 }

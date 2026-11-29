@@ -438,6 +438,71 @@ def fig7(root: Path, out: Path):
     return save(fig, out, "fig7_vad_cache_ablation")
 
 
+# --------------------------------------------------------------------------
+# Fig. 8 - Commercial UE5 DX12 (Jusant, 8.1 GiB, 22,298 VADs)
+# --------------------------------------------------------------------------
+def fig8(root: Path, out: Path):
+    ev = read(root, "out/bench_m6/ue5_jusant_eval.csv")
+    un = read(root, "out/bench_m6/ue5_jusant_clean_unload.csv")
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(COL2, 2.55), gridspec_kw={"width_ratios": [1.05, 1.10, 1.05]})
+
+    # (a) Real 104 MiB UE5 .text SIMD scan throughput
+    sc = ev[ev.record == "scan"].set_index("backend")
+    bes = ["scalar", "sse2", "avx2"]
+    vals = [float(sc.loc[b, "throughput_gib_s"]) for b in bes]
+    spds = [float(sc.loc[b, "speedup_vs_scalar"]) for b in bes]
+    x1 = np.arange(len(bes))
+    bars1 = ax1.bar(x1, vals, 0.56, color=[BACKEND_COLORS[b] for b in bes], edgecolor="black", linewidth=0.4)
+    for b, v, s in zip(bars1, vals, spds):
+        lbl = f"{v:.2f}" if s == 1.0 else f"{v:.2f}\n({s:.2f}x)"
+        ax1.annotate(lbl, (b.get_x() + b.get_width() / 2, v), xytext=(0, 2), textcoords="offset points",
+                     ha="center", va="bottom", fontsize=5.7, fontweight="bold" if s > 1.0 else "normal")
+    ax1.set_xticks(x1, ["Scalar", "SSE2", "AVX2"])
+    ax1.set_ylabel("Throughput (GiB/s)")
+    ax1.set_title("(a) Live UE5 104 MiB .text scan")
+    ax1.set_ylim(0, max(vals) * 1.38)
+    ax1.text(0.03, 0.96, "35,620 hits\n(100% agree)", transform=ax1.transAxes, va="top", fontsize=5.5,
+             bbox={"facecolor": "white", "edgecolor": "#BBBBBB", "linewidth": 0.4, "pad": 2})
+
+    # (b) 22,298-VAD 8.1 GiB read-cache ablation (log scale, us)
+    rc = ev[ev.record == "read_cache"].set_index("case")
+    qs = [("p50", "p50_ns"), ("p95", "p95_ns"), ("p99", "p99_ns"), ("mean", "mean_ns")]
+    u_us = [float(rc.loc["uncached_virtualquery", c]) / 1000.0 for _, c in qs]
+    c_us = [float(rc.loc["cached_16slot", c]) / 1000.0 for _, c in qs]
+    x2 = np.arange(len(qs))
+    w = 0.36
+    ax2.bar(x2 - w / 2, u_us, w, color=C["red"], alpha=0.85, edgecolor="black", linewidth=0.4, label="Per-read VQ")
+    ax2.bar(x2 + w / 2, c_us, w, color=C["blue"], alpha=0.90, edgecolor="black", linewidth=0.4, label="VAD cache")
+    for xi, uv, cv in zip(x2, u_us, c_us):
+        spd = uv / cv
+        txt = f"{spd:,.0f}x" if spd >= 100 else f"{spd:.1f}x"
+        ax2.annotate(txt, (xi + w / 2, cv), xytext=(1.5, 2), textcoords="offset points",
+                     ha="center", va="bottom", fontsize=5.1, color=C["blue"], fontweight="bold")
+    ax2.set_yscale("log")
+    ax2.set_xticks(x2, [q for q, _ in qs])
+    ax2.set_ylabel(r"Read latency ($\mu$s, log)")
+    ax2.set_title("(b) 8.1 GiB / 22.3k-VAD read cache")
+    ax2.set_ylim(min(c_us) * 0.4, max(u_us) * 4.0)
+    ax2.legend(loc="upper left", fontsize=5.5)
+
+    # (c) 15-cycle live UE5 DX12 Clean Unload stress (alternating C++ / Lua)
+    ok = (un.inject_ok == 1) & (un.first_frame_ok == 1) & (un.unload_ok == 1) & (un.module_unloaded == 1) & (un.target_alive == 1)
+    bar_cols = [C["blue"] if a == "dll" else C["green"] for a in un.adapter]
+    ax3.bar(un.cycle, un.unload_ms, color=bar_cols, alpha=0.85, edgecolor="black", linewidth=0.3)
+    ax3.plot(un.cycle, un.inject_ms, marker=".", ms=3, lw=0.8, color=C["purple"], label="Inject (ms)")
+    ax3.set_xlabel("Cycle")
+    ax3.set_ylabel("Time (ms)")
+    ax3.set_title(f"(c) {int(ok.sum())}/{len(un)} DX12 unloads, 0 crashes")
+    ax3.set_ylim(0, un.unload_ms.max() * 1.48)
+    ax3.set_xticks([1, 5, 10, 15])
+    from matplotlib.patches import Patch
+    ax3.legend(handles=[Patch(facecolor=C["blue"], edgecolor="black", lw=0.3, label="Unload (C++ 8.6 us)"),
+                        Patch(facecolor=C["green"], edgecolor="black", lw=0.3, label="Unload (Lua 26.8 us)"),
+                        plt.Line2D([], [], marker=".", lw=0.8, color=C["purple"], label="Inject (4.3-8.4 ms)")],
+               loc="upper right", fontsize=5.2)
+    return save(fig, out, "fig8_ue5_dx12")
+
+
 def main() -> int:
     here = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -450,7 +515,7 @@ def main() -> int:
     print(f"plot_paper_figures: reading {args.root / 'out'} -> {out}")
     written = []
     try:
-        for f in (fig2, fig3, fig4, fig5, fig6, fig7):
+        for f in (fig2, fig3, fig4, fig5, fig6, fig7, fig8):
             written += f(args.root, out)
     except (FileNotFoundError, KeyError, IndexError) as e:
         print(f"error: {e}", file=sys.stderr)

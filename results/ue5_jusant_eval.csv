@@ -1,0 +1,23 @@
+record,case,backend,iterations,median_ms,throughput_gib_s,speedup_vs_scalar,hits,p50_ns,p95_ns,p99_ns,mean_ns,value,unit,note
+process,vad_region_count,,,,,,,,,,,22298,regions,pid=32000 module=ASC-Win64-Shipping.exe
+process,committed_mib,,,,,,,,,,,8120.148,MiB,committed readable image+private+mapped
+process,image_mib,,,,,,,,,,,157.250,MiB,base=0x7ff6cf5d0000
+process,graphics_api,,,,,,,,,,,12,d3d_version,d3d12_loaded=1 d3d11_loaded=1 (12 when d3d12.dll is mapped)
+process,exec_mib,,,,,,,,,,,104.062,MiB,executable image sections scanned unreadable_chunks=0
+scan,x64_prologue,scalar,5,139.9640,0.7261,1.000,35620,,,,,,,pattern="48 89 5C 24 ? 57 48 83 EC ?" actual=scalar consistent=1
+scan,x64_prologue,sse2,5,26.8592,3.7836,5.211,35620,,,,,,,pattern="48 89 5C 24 ? 57 48 83 EC ?" actual=sse2 consistent=1
+scan,x64_prologue,avx2,5,23.4663,4.3306,5.964,35620,,,,,,,pattern="48 89 5C 24 ? 57 48 83 EC ?" actual=avx2 consistent=1
+read_cache,uncached_virtualquery,,2000,,,,,548.6,84197.7,204629.9,14078.2,2000,reads_ok,failed=0 probes=8 (image=2 heap=6)
+read_cache,cached_16slot,,2000,,,,,32.1,33.9,43.4,33.0,2000,reads_ok,failed=0 cache_hits=2000
+read_cache,speedup_p50,,,,,,,,,,,17.081,x,uncached_p50/cached_p50 (mean ratio 426.788)
+frame,frames,,,,,,,,,,,852,frames,
+frame,native_device_pct,,,,,,,,,,,0.000,%,device_frames=0 (ID3D11Device per Present; 0 is expected on DX12)
+frame,fps,,,,,,,,,,,105.569,fps,from Present delta_seconds
+frame,mspf,,851,,,,,9342600.0,11853850.0,13365100.0,9472444.7,9.3426,ms,frame interval quantiles in ns; value = p50 ms
+frame,probe_16_reads,,852,,,,,3362.4,6270.1,9066.5,3785.8,0,read_failures,16 reads per frame cache_hits=13640 cache_misses=8
+frame,adapter_callback,,852,,,,,3587.2,6644.9,9672.8,4007.4,,ns,ue5_probe on_game_tick cost
+frame,measurements,,,,,,,,,,,1,complete,
+runtime,inject_ms,,,,,,,,,,,35.470,ms,pid=32000
+runtime,unload_ms,,,,,,,,,,,178.294,ms,module_unloaded=1 target_alive=1
+runtime,present_hook,,,,,,,,,,,1,ok,graphics_api=D3D12 probe_driver=hardware first_frame=1
+runtime,frame_callback,,852,,,,,7600.0,12900.0,18100.0,8550.0,260.80,max_us,Vespera pipeline per Present (skipped=5)

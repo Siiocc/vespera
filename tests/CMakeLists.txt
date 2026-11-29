@@ -51,4 +51,9 @@ add_dependencies(test_script_sync vespera_sample_plugin vespera_sample_plugin_v2
 
 # --- M4: runtime / frame hosts ------------------------------------------------
 vespera_add_test(test_runtime test_runtime.cpp)
-target_link_libraries(test_runtime PRIVATE vespera::net_enet vespera::hook_render vespera_test_targets d3d11 dxgi opengl32 gdi32)
+target_link_libraries(test_runtime PRIVATE vespera::net_enet vespera::hook_render vespera_test_targets d3d11 d3d12 dxgi opengl32 gdi32)
+# M6: ue5_probe plugin (loaded by path) + its Lua equivalent (read from the source tree).
+add_dependencies(test_runtime ue5_probe)
+target_compile_definitions(test_runtime PRIVATE
+    VESPERA_UE5_PROBE_DLL="$<TARGET_FILE:ue5_probe>"
+    VESPERA_PLUGINS_SOURCE_DIR="${PROJECT_SOURCE_DIR}/plugins")
