@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 frida_equiv16_bench.py - Strictly equivalent 16x uint32 read-only workload
-comparison (Vespera Lua safe-read vs Frida 16.7.19 unchecked/range-checked)
-across 10 independent 60 Hz processes, with 95% Bootstrap CI and Mann-Whitney U.
+comparison (Vespera Lua safe-read vs Frida 16.7.19 raw / try-catch /
+cached-range / live-range-checked reads)
+across 10 independent 60 Hz processes, with 95% bootstrap CI and exact two-sided Mann-Whitney U.
 
 Output:
   results/frida_vs_vespera_equiv16.csv
@@ -54,14 +55,22 @@ def write_read16_ini(path: Path, port: int, rt_log: Path) -> None:
     path.write_text(text, encoding="ascii")
 
 
-FRIDA_EQUIV_SCRIPTS = {
-    "frida_js_read16": r"""
-const m = Process.enumerateModules()[0];
-const base = m.base;
+# All Frida modes read the same 16 addresses as read16_probe.lua: the anchor
+# found by the identical byte signature, plus i*64. The scan runs once at load.
+_FRIDA_PRELUDE = r"""
+const m = Process.getModuleByName('dummy_game.exe');
+const hits = Memory.scanSync(m.base, m.size, '56 53 50 2D 44 55 4D 4D 59 2D 41 4E 43 48 A5 5A');
+if (hits.length === 0) throw new Error('anchor signature not found');
+const anchor = hits[0].address;
 const target = Module.getExportByName(null, 'dummy_game_tick');
 const addrs = [];
-for (let i = 0; i < 16; i++) addrs.push(base.add(i * 64));
+for (let i = 0; i < 16; i++) addrs.push(anchor.add(i * 64));
 let ticks = 0, sink = 0;
+"""
+
+FRIDA_EQUIV_SCRIPTS = {
+    # readU32() raises a JS exception on access violation; unguarded here.
+    "frida_js_read16": _FRIDA_PRELUDE + r"""
 Interceptor.attach(target, {
   onEnter() {
     let acc = 0;
@@ -71,13 +80,40 @@ Interceptor.attach(target, {
   }
 });
 """,
-    "frida_js_saferead16": r"""
-const m = Process.enumerateModules()[0];
-const base = m.base;
-const target = Module.getExportByName(null, 'dummy_game_tick');
-const addrs = [];
-for (let i = 0; i < 16; i++) addrs.push(base.add(i * 64));
-let ticks = 0, sink = 0;
+    # Fault-tolerant: each read wrapped in try/catch (Frida's own fault guard).
+    "frida_js_trycatch16": _FRIDA_PRELUDE + r"""
+Interceptor.attach(target, {
+  onEnter() {
+    let acc = 0;
+    for (let i = 0; i < 16; i++) {
+      try { acc = (acc + addrs[i].readU32()) | 0; } catch (e) { }
+    }
+    sink = acc;
+    if (++ticks === 1) send('first_tick');
+  }
+});
+""",
+    # Range cache: protection queried once per address at load, bounds checked per read.
+    # Mirrors Vespera's VAD-region cache but never revalidates (stale after VirtualFree).
+    "frida_js_cachedrange16": _FRIDA_PRELUDE + r"""
+const ranges = addrs.map(a => Process.findRangeByAddress(a));
+Interceptor.attach(target, {
+  onEnter() {
+    let acc = 0;
+    for (let i = 0; i < 16; i++) {
+      const r = ranges[i];
+      if (r !== null && r.protection.indexOf('r') !== -1 &&
+          addrs[i].compare(r.base) >= 0 && addrs[i].add(4).compare(r.base.add(r.size)) <= 0) {
+        try { acc = (acc + addrs[i].readU32()) | 0; } catch (e) { }
+      }
+    }
+    sink = acc;
+    if (++ticks === 1) send('first_tick');
+  }
+});
+""",
+    # Per-read live range query (strongest freshness, highest cost).
+    "frida_js_saferead16": _FRIDA_PRELUDE + r"""
 Interceptor.attach(target, {
   onEnter() {
     let acc = 0;
@@ -94,35 +130,18 @@ Interceptor.attach(target, {
 
 
 def mann_whitney_u_and_cliffs_delta(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
-    """Two-sided normal-approx Mann-Whitney U p-value (with tie correction) and Cliff's delta."""
+    """Two-sided exact Mann-Whitney U (falls back to asymptotic on ties) and Cliff's delta."""
+    from scipy.stats import mannwhitneyu
+
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
-    nx, ny = len(x), len(y)
-    # Cliff's delta: P(x > y) - P(x < y)
     gt = sum(1 for a in x for b in y if a > b)
     lt = sum(1 for a in x for b in y if a < b)
-    delta = (gt - lt) / (nx * ny)
-    # Rank sum for U
-    combined = np.concatenate([x, y])
-    order = np.argsort(combined)
-    ranks = np.empty(len(combined), dtype=float)
-    i = 0
-    while i < len(combined):
-        j = i
-        while j + 1 < len(combined) and combined[order[j + 1]] == combined[order[i]]:
-            j += 1
-        avg_rank = 0.5 * (i + j) + 1.0
-        for k in range(i, j + 1):
-            ranks[order[k]] = avg_rank
-        i = j + 1
-    r1 = ranks[:nx].sum()
-    u1 = r1 - nx * (nx + 1) / 2.0
-    u = min(u1, nx * ny - u1)
-    mu = nx * ny / 2.0
-    sigma = math.sqrt(nx * ny * (nx + ny + 1) / 12.0)
-    z = (abs(u - mu) - 0.5) / sigma if sigma > 0 else 0.0
-    p = math.erfc(z / math.sqrt(2.0))
-    return u, p, delta
+    delta = (gt - lt) / (len(x) * len(y))
+    tied = len(np.unique(np.concatenate([x, y]))) < len(x) + len(y)
+    res = mannwhitneyu(x, y, alternative="two-sided", method="asymptotic" if tied else "exact")
+    u = min(res.statistic, len(x) * len(y) - res.statistic)
+    return float(u), float(res.pvalue), delta
 
 
 def boot_ci(arr: np.ndarray, n: int = 2000) -> tuple[float, float]:
@@ -139,6 +158,8 @@ def main() -> int:
         "uninjected_baseline",
         "vespera_lua_saferead16",
         "frida_js_read16",
+        "frida_js_trycatch16",
+        "frida_js_cachedrange16",
         "frida_js_saferead16",
     ]
     rows = []

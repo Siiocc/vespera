@@ -64,16 +64,20 @@ Beyond native C++ injection, Vespera's layer boundaries were validated on a comm
 
 ### Head-to-Head Baseline: Vespera vs. Frida 16.7.19
 
-Strictly equivalent 16× `uint32` read-only workload on identical 60 Hz `dummy_game_tick` hooks ($n=10$ independent runs each, [`results/frida_vs_vespera_equiv16.csv`](results/frida_vs_vespera_equiv16.csv), plus end-to-end & 20-cycle lifecycle CSVs):
+Equivalent 16× `uint32` read-only workload on identical 60 Hz `dummy_game_tick` hooks ($n=10$ independent runs each, [`results/frida_vs_vespera_equiv16.csv`](results/frida_vs_vespera_equiv16.csv), plus end-to-end & 20-cycle lifecycle CSVs):
 
-| Strictly Equivalent Mode ($n=10$ runs) | p50 (µs) | 95% Bootstrap CI (µs) | p99 (µs) | vs. Vespera Lua | Mann-Whitney $U$ / Cliff's $\delta$ |
+| Equivalent read mode ($n=10$ runs) | p50 (µs) | 95% Bootstrap CI (µs) | p99 (µs) | vs. Vespera Lua | Exact Mann-Whitney $U$ / Cliff's $\delta$ |
 |---|---:|---|---:|---:|---|
-| Uninjected baseline | 1.40 | `[1.20, 1.50]` | 4.25 | — | — |
-| **Vespera Lua** (16 safe reads, VAD cache + SEH) | **23.35** | **`[21.70, 26.00]`** | **72.10** | **1.00×** | — |
-| Frida 16.7.19 (`read16`, unchecked) | 50.60 | `[49.50, 53.71]` | 141.25 | **2.17× slower** | $U=0,\; p=1.83\times 10^{-4},\; \delta=+1.00$ |
-| Frida 16.7.19 (`saferead16`, range-checked) | **1,454.85** | **`[1,399.1, 1,507.1]`** | **2,770.30** | **62.31× slower** | $U=0,\; p=1.83\times 10^{-4},\; \delta=+1.00$ |
+| Uninjected baseline | 1.05 | `[1.00, 1.15]` | 3.65 | — | — |
+| **Vespera Lua** (16 safe reads, VAD cache + SEH) | **23.55** | **`[22.20, 24.20]`** | **68.70** | **1.00×** | — |
+| Frida 16.7.19 (raw `readU32`) | 46.85 | `[44.50, 47.80]` | 145.85 | 1.99× slower | $U=0,\; p=1.08\times 10^{-5},\; \delta=+1.00$ |
+| Frida 16.7.19 (`readU32` in `try/catch`) | 47.45 | `[45.70, 48.00]` | 145.45 | 2.01× slower | $U=0,\; p=1.08\times 10^{-5},\; \delta=+1.00$ |
+| Frida 16.7.19 (ranges cached at load) | 66.65 | `[63.70, 67.45]` | 195.40 | 2.83× slower | $U=0,\; p=1.08\times 10^{-5},\; \delta=+1.00$ |
+| Frida 16.7.19 (live `findRangeByAddress` per read) | 1,389.30 | `[1,366.2, 1,440.5]` | 2,262.45 | 58.99× slower | $U=0,\; p=1.08\times 10^{-5},\; \delta=+1.00$ |
 
-In full end-to-end runs (`frida_vs_vespera_frame.csv`), Vespera's C++ adapter (13.8 µs p50) also outperforms Frida's empty `noop` hook (17.0 µs). In 20-cycle attach/detach stress (`frida_vs_vespera_lifecycle.csv`), both achieved 20 / 20 survival and module removal; note that teardown semantics differ—Frida detaches a JS session in 1.7 ms without draining background transport threads or a 50 ms quiescent grace barrier, whereas Vespera's 7-step Clean Unload (227.4 ms) trades one-time teardown time for deterministic unload safety and **2.2×–62.3×** lower per-frame hot-path latency.
+Both sides read the same 16 addresses (found by the same byte signature). Frida's `readU32` already throws on an access violation, so the ~2× gap against the exception-guarded and range-cached variants is the headline result; the live-query variant is an upper bound on naive validation cost.
+
+In full end-to-end runs (`frida_vs_vespera_frame.csv`), Vespera's C++ adapter (13.8 µs p50) also outperforms Frida's empty `noop` hook (17.0 µs). In 20-cycle attach/detach stress (`frida_vs_vespera_lifecycle.csv`), both achieved 20 / 20 survival and module removal; note that teardown semantics differ—Frida detaches a JS session in 1.7 ms without draining background transport threads or a 50 ms quiescent grace barrier, whereas Vespera's 7-step Clean Unload (227.4 ms) trades one-time teardown time for deterministic unload safety and about 2× lower per-frame hot-path latency than Frida's exception-guarded reads.
 
 ## Architecture
 
