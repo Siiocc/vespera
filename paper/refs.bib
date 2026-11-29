@@ -1,57 +1,38 @@
-@misc{li2026mempointerlab,
+@misc{li2026mempointerlab_preprint,
   author       = {Siyuan Li},
   title        = {Efficient Dynamic Memory Identification and Multi-Level Pointer Chain Localization for Modern {3D} Game Engines via {CSR} Graphs and Asymmetric Bidirectional Pruning},
-  year         = {2026},
   month        = nov,
+  year         = {2026},
   publisher    = {Zenodo},
   doi          = {10.5281/zenodo.24587442},
   url          = {https://doi.org/10.5281/zenodo.24587442}
 }
 
-@misc{li2026mempointerlab_sw,
+@software{li2026mempointerlab_software,
   author       = {Siyuan Li},
   title        = {{mem-pointer-lab}: Dynamic Memory Data Identification and Multi-Level Pointer Chain Optimization for Modern {3D} Game Engines},
-  year         = {2026},
   month        = nov,
+  year         = {2026},
   publisher    = {Zenodo},
+  version      = {v1.0.0},
   doi          = {10.5281/zenodo.24586921},
-  url          = {https://github.com/Siiocc/mem-pointer-lab}
-}
-
-@misc{godot4,
-  author       = {{Godot Engine Contributors}},
-  title        = {Godot Engine 4.3-stable},
-  year         = {2024},
-  url          = {https://godotengine.org/}
-}
-
-@misc{safetyhook,
-  author       = {{cursey}},
-  title        = {{SafetyHook}: A {C++23} Hooking Library for {x86/x86\_64}},
-  year         = {2024},
-  url          = {https://github.com/cursey/safetyhook}
-}
-
-@misc{enet,
-  author       = {Lee Salzman},
-  title        = {{ENet}: Reliable {UDP} Networking Library},
-  year         = {2023},
-  url          = {http://enet.bespin.org/}
-}
-
-@misc{sol2,
-  author       = {{ThePhD}},
-  title        = {{sol2}: A {C++} Library Binding to {Lua}},
-  year         = {2023},
-  url          = {https://github.com/ThePhD/sol2}
+  url          = {https://doi.org/10.5281/zenodo.24586921}
 }
 
 @book{russinovich2017windows,
-  author       = {Pavel Yosifovich and Alex Ionescu and Mark E. Russinovich and David A. Solomon},
+  author       = {Mark Russinovich and David A. Solomon and Alex Ionescu},
   title        = {Windows Internals, Part 1: System Architecture, Processes, Threads, Memory Management, and More},
   edition      = {7th},
   publisher    = {Microsoft Press},
   year         = {2017}
+}
+
+@inproceedings{hunt1999detours,
+  author       = {Galen Hunt and Doug Brubacher},
+  title        = {Detours: Binary Interception of Win32 Functions},
+  booktitle    = {Proceedings of the 3rd USENIX Windows NT Symposium},
+  pages        = {135--143},
+  year         = {1999}
 }
 
 @inproceedings{luk2005pin,
@@ -70,26 +51,100 @@
   year         = {2003}
 }
 
-@article{lamport1998parttime,
+@article{lamport1983specifying,
   author       = {Leslie Lamport},
-  title        = {The Part-Time Parliament},
-  journal      = {ACM Transactions on Computer Systems},
-  volume       = {16},
+  title        = {Specifying Concurrent Program Modules},
+  journal      = {ACM Transactions on Programming Languages and Systems (TOPLAS)},
+  volume       = {5},
   number       = {2},
-  pages        = {133--169},
-  year         = {1998}
+  pages        = {190--222},
+  year         = {1983}
+}
+
+@article{mckenney2001rcu,
+  author       = {Paul E. McKenney and Jonathan Appavoo and Andi Kleen and Orran Krieger and Rusty Russell and Dipankar Sarma and Maneesh Soni},
+  title        = {Read-Copy Update},
+  journal      = {Proceedings of the Ottawa Linux Symposium},
+  pages        = {338--367},
+  year         = {2001}
+}
+
+@article{claypool2006latency,
+  author       = {Mark Claypool and Kajal Claypool},
+  title        = {Latency and Player Actions in Online Games},
+  journal      = {Communications of the ACM},
+  volume       = {49},
+  number       = {11},
+  pages        = {40--45},
+  year         = {2006}
+}
+
+@book{glazer2015multiplayer,
+  author       = {Joshua Glazer and Sanjay Madhav},
+  title        = {Multiplayer Game Programming: Architecting Networked Games},
+  publisher    = {Addison-Wesley Professional},
+  year         = {2015}
+}
+
+@inproceedings{bernier2001latency,
+  author       = {Yahn W. Bernier},
+  title        = {Latency Compensating Methods in Client/Server In-Game Protocol Design and Optimization},
+  booktitle    = {Proceedings of the Game Developers Conference (GDC)},
+  year         = {2001}
+}
+
+@misc{godot4,
+  author       = {{Godot Engine Contributors}},
+  title        = {Godot Engine 4.3 Open-Source {3D} Game Engine},
+  year         = {2024},
+  howpublished = {\url{https://github.com/godotengine/godot}}
+}
+
+@misc{safetyhook,
+  author       = {{SafetyHook Contributors}},
+  title        = {{SafetyHook}: A {C++23} Hooking Library with {Zydis} Relocation},
+  year         = {2025},
+  howpublished = {\url{https://github.com/cursey/safetyhook}}
+}
+
+@misc{enet,
+  author       = {Lee Salzman},
+  title        = {{ENet}: Reliable {UDP} Networking Library},
+  year         = {2024},
+  howpublished = {\url{http://enet.bespin.org/}}
 }
 
 @misc{steamworks,
   author       = {{Valve Corporation}},
-  title        = {Steamworks {SDK}: Networking Sockets and {P2P} Relay},
-  year         = {2024},
-  url          = {https://partner.steamgames.com/doc/api/ISteamNetworkingSockets}
+  title        = {{Steamworks SDK}: Matchmaking and {ISteamNetworkingMessages} Documentation},
+  year         = {2025},
+  howpublished = {\url{https://partner.steamgames.com/doc/api/ISteamNetworkingMessages}}
 }
 
-@misc{foster2020coop,
-  author       = {T. Foster and A. Silva},
-  title        = {Retrofitting Cooperative Multiplayer onto Legacy Single-Player Engines via Binary Instrumentation},
-  howpublished = {Game Developer Postmortem / Open-Source Modding Survey},
-  year         = {2020}
+@misc{bepinex,
+  author       = {{BepInEx Contributors}},
+  title        = {{BepInEx} 6: Unity / {IL2CPP} Plugin Framework},
+  year         = {2025},
+  howpublished = {\url{https://github.com/BepInEx/BepInEx}}
+}
+
+@misc{frida,
+  author       = {Ole Andr{\'e} Vadla Ravn{\aa}s},
+  title        = {Frida: Dynamic Instrumentation Toolkit},
+  year         = {2025},
+  howpublished = {\url{https://frida.re/}}
+}
+
+@misc{sol2,
+  author       = {JeanHeyd Meneide},
+  title        = {{sol2}: C++ $\leftrightarrow$ Lua API Wrapper},
+  year         = {2024},
+  howpublished = {\url{https://github.com/ThePhD/sol2}}
+}
+
+@misc{silverpinescoop,
+  author       = {Siyuan Li},
+  title        = {{Silver Pines Coop}: {BepInEx} {IL2CPP} Co-op Mod for {Silver Pines} (v1.0.0)},
+  year         = {2026},
+  howpublished = {\url{https://github.com/Siiocc/silver-pines-coop}}
 }

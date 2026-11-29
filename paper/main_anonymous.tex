@@ -16,285 +16,331 @@
 
 \begin{document}
 
-\title{Vespera: A Non-Invasive Runtime Memory Probe and Multiplayer Retrofitting Architecture for Closed-Source 3D Games}
+\title{Vespera: Non-Invasive Runtime Memory Probing and Multiplayer Retrofitting for Unmodified Single-Player 3D Games}
 
 \author{\IEEEauthorblockN{Anonymous Author(s)}
-\IEEEauthorblockA{\textit{Affiliation omitted for double-blind review}}
+\IEEEauthorblockA{\textit{Anonymous Affiliation}\\
+Artifact Repository: \textit{Available upon acceptance (anonymized for double-blind review)}}
 }
 
 \maketitle
 
 \begin{abstract}
-Retrofitting cooperative multiplayer or live state synchronization onto closed-source, single-player 3D games without engine source code or debug symbols is typically implemented as fragile, one-off DLL mods that entangle memory offsets, rendering hooks, blocking network I/O, and ad-hoc unload logic. We present \textbf{Vespera}, a modular Windows x64 C++20 runtime engine that decouples non-invasive binary instrumentation from game-specific state synchronization. Building upon prior multi-level pointer-chain localization techniques, Vespera introduces four synergistic mechanisms: (1) an AVX2/SSE2 signature scanner and a \textbf{VAD-region read cache with SEH \texttt{PAGE\_GUARD} re-arming} that eliminates a 22$\times$ kernel Virtual Address Descriptor (VAD) traversal bottleneck observed in real 3D engine heaps; (2) a frame-loop hook layer (DX11 \texttt{Present}, OpenGL \texttt{wglSwapBuffers}, and generic tick targets) protected by atomic \texttt{InFlightGuard} quiescence for crash-free hot unloading; (3) a lock-free SPSC \texttt{NetBridge} isolating the game thread from transport I/O (ENet UDP and Steamworks P2P), paired with an epoch-fenced \texttt{SceneTransitionBarrier}; and (4) dual hot-reloadable adapters via shadow-copied C++ plugin DLLs and sandboxed Lua/Sol2 scripts. Across 84 automated unit/integration tests, a 300-trial fault-injected barrier suite (0 deadlocks), a 50-cycle hot-unload stress test (100\% target survival), and live end-to-end validation on an unmodified \textbf{Godot 4.3-stable} 3D engine (300\,FPS), Vespera achieves \textbf{0.0000} 3D coordinate sync error (1.6--3.2\,ms latency), \textbf{20/20} crash-free inject/unload cycles, and reduces host frame-callback overhead from 65.7\,$\mu$s (1.95\% frame budget) to \textbf{9.12\,$\mu$s} (\textbf{0.26\%} frame budget, 7.2$\times$ speedup) using a 68-LoC Lua adapter.
+Retrofitting closed-source, single-player 3D games and legacy native software with cooperative multiplayer capabilities traditionally forces developers to write monolithic, game-specific modifications that re-implement binary hooking, memory probing, networking, and scene synchronization for every engine. A retrospective audit of a commercial Unity~6 IL2CPP co-op modification (\texttt{Silver Pines Coop}) shows that 41.0\% of the codebase (2,296 of 5,603 LoC) consists of non-game runtime, networking, and test-harness plumbing with zero cross-engine reuse. We present \textbf{Vespera}, a Windows x64 C++20 runtime and SDK that decouples reusable non-invasive instrumentation from per-game state adapters. Vespera contributes four synergistic mechanisms: (1) a \textbf{fault-invalidated VAD-region read cache with SEH \texttt{PAGE\_GUARD} re-arming} paired with AVX2/SSE2 masked signature scanning (up to 9.14--13.22\,GiB/s), eliminating a 22$\times$ Windows kernel VAD-tree scaling bottleneck discovered during real-engine profiling and accelerating 4-level pointer resolution by 10.1$\times$ (126.6\,ns) and 64-watch polling by 14.8$\times$; (2) a \textbf{lock-free SPSC \texttt{NetBridge}} decoupling hooked render/game threads from pluggable \texttt{ITransport} backends (ENet UDP, Steamworks P2P, and deterministic weak-network Loopback), reducing Game-Thread P99 networking latency by 2.5$\times$--6.0$\times$ (205\,$\mu$s $\to$ 34\,$\mu$s) while eliminating 6.2\% spurious ENet congestion drops caused by 60\,Hz frame polling; (3) a \textbf{dual-channel \texttt{StateSyncBus} and epoch-fenced \texttt{SceneTransitionBarrier}} achieving 0 deadlocks across 300 three-node fault-injection trials (including 10\% loss / 50\,ms jitter, asymmetric 50/500\,ms loads, mid-transition peer dropouts, and timeout aborts with 50/50 stale-epoch rejection); and (4) \textbf{zero-singleton lifecycle management} featuring a Dekker \texttt{seq\_cst} 7-step Clean Unload protocol alongside shadow-copy hot-reloadable C++ plugins (1.58\,ms reload) and sandboxed Lua~5.4/Sol2 scripts (0.08\,ms reload, 19.5$\times$ faster). Across 84 automated tests and three heterogeneous targets---a Win32 C++ testbed (50/50 Clean Unload cycles, 0.21\%--0.37\% of a 60\,Hz frame), an \textbf{unmodified 64-bit Godot~4.3-stable} OpenGL~3.3 3D scene directly consuming 5-level \texttt{Node3D} chains recovered by prior offline analysis~\cite{li2026mempointerlab_preprint} via a 68-LoC Lua script (0.0000 sync error, 0.26\% of a 300\,FPS frame after a 7.2$\times$--8.3$\times$ VAD-cache speedup, 20/20 Clean Unloads), and a full architectural refactoring of a commercial \textbf{Unity~6000.3 IL2CPP} co-op mod (48/48 offline tests, 131/131 metadata checks, live dual-instance verification)---Vespera demonstrates low-overhead, crash-free cross-engine multiplayer retrofitting.
 \end{abstract}
 
 \begin{IEEEkeywords}
-3D game engines, binary instrumentation, multiplayer retrofitting, memory probe, lock-free SPSC, Clean Unload, Godot 4, C++20.
+3D game engines, multiplayer retrofitting, dynamic binary instrumentation, lock-free networking, virtual memory probing, scene synchronization, Godot~4, Unity IL2CPP, C++20.
 \end{IEEEkeywords}
 
 % =============================================================================
 \section{Introduction}
+\label{sec:intro}
 % =============================================================================
 
-Adding cooperative multiplayer, live telemetry, or deterministic state synchronization to closed-source single-player 3D games and legacy desktop software is a recurring systems engineering challenge. When source code and PDB symbols are unavailable, practitioners resort to DLL injection, inline/VTable hooking, and runtime memory probing~\cite{foster2020coop}. In practice, however, nearly all such mods are built as monolithic, game-specific patches ($\sim$1,800+\,LoC) where pointer offsets, DX11/OpenGL hooks, blocking socket calls, and game-state machines are tightly coupled. Moving to a second title requires rewriting the entire runtime, and unloading the injected DLL mid-session frequently crashes the host process due to in-flight detours or dangling callbacks.
+Adding cooperative multiplayer support to closed-source single-player games and legacy interactive applications is a longstanding software engineering challenge with practical value for game preservation, accessibility, and automated multi-agent testing. Because source code and debug symbols are unavailable, community co-op modifications rely on runtime injection, function detouring~\cite{hunt1999detours}, dynamic memory probing, and custom peer-to-peer (P2P) synchronization.
 
-Prior work on external dynamic memory localization~\cite{li2026mempointerlab} recovers ASLR-invariant multi-level pointer chains from 64-bit 3D engine heaps using Compressed Sparse Row Pointer Maps (CSR-PM) and Asymmetric Meet-in-the-Middle pruning. Yet turning recovered pointer chains into a live, frame-synchronized, networked multiplayer runtime introduces four distinct systems challenges:
+In practice, however, almost all existing retrofitting projects are built as bespoke monoliths tied to a single binary or managed runtime (e.g., BepInEx~\cite{bepinex} for Unity or script extenders for proprietary engines). An empirical audit of a production Unity~6000.3 IL2CPP cooperative modification (\texttt{Silver Pines Coop}~\cite{silverpinescoop}) illustrates this engineering tax quantitatively: across 5,603 non-blank, non-comment lines of C\# (22 files in v0.7.0), \textbf{2,296 LoC (41.0\%)} were dedicated solely to non-game plumbing, including a 1,137-LoC monolithic \texttt{SteamNetManager}, Steamworks callback pumping, low-level IL2CPP memory access, and a custom two-copy local testing harness. Moving to a native C++ engine such as Godot~4 or Unreal Engine requires rewriting 100\% of this infrastructure from scratch.
+
+Beyond code duplication, building a \emph{general-purpose, non-invasive} native injection runtime on Windows x64 exposes four deep systems challenges that synthetic prototypes frequently overlook:
 \begin{enumerate}
-    \item \textbf{Kernel VAD amplification in real 3D engines:} Validating in-process memory reads via \texttt{VirtualQuery} before every dereference appears cheap in small test processes ($\sim$0.25\,$\mu$s), but we observe a \textbf{22$\times$ slowdown} ($\sim$5.5\,$\mu$s/call) inside a real Godot~4.3 heap due to deep Windows kernel Virtual Address Descriptor (VAD) trees~\cite{russinovich2017windows}. Naively removing \texttt{VirtualQuery} and relying solely on Structured Exception Handling (SEH), however, silently clears \texttt{PAGE\_GUARD} tripwires used by host engines.
-    \item \textbf{Frame-time isolation:} Performing network polling or serialization directly inside the hooked render/tick thread introduces tail-latency spikes (p99 $> 200\,\mu$s) and packet drops.
-    \item \textbf{Distributed scene transitions:} Uncoordinated level loads across peers cause stale state overwrites and deadlocks when one peer disconnects or times out mid-transition.
-    \item \textbf{Quiescent Clean Unload:} Detaching inline/VTable hooks and calling \texttt{FreeLibraryAndExitThread} while the game thread is executing inside a detour callback or adapter script causes immediate use-after-free crashes.
+    \item \textbf{Windows kernel VAD-tree scaling in safe memory probing:} In-process memory reads must guard against dangling pointers and avoid stripping \texttt{PAGE\_GUARD} traps (e.g., stack guard pages). Pre-validating every read with \texttt{VirtualQuery} appears cheap in small test binaries ($\approx 0.25\,\mu$s), but scales \textbf{22$\times$ slower} ($\approx 5.5\,\mu$s/read) inside large 3D engines such as Godot~4.3 due to kernel Virtual Address Descriptor (VAD) tree traversal~\cite{russinovich2017windows}.
+    \item \textbf{Game-thread frame-rate coupling to transport congestion control:} Invoking a UDP transport such as ENet~\cite{enet} directly inside a hooked 60\,Hz render loop inflates Game-Thread tail latency and services sockets only once every 16.7\,ms, causing ENet to overestimate round-trip time (RTT) and spuriously drop unreliable packets even on localhost.
+    \item \textbf{Black-box scene transition deadlocks and stale control packets:} Single-player games lack native networked level-loading hooks. Asymmetric loading times, mid-transition peer disconnections, or delayed control packets under packet loss easily deadlock naive barriers or corrupt subsequent transitions.
+    \item \textbf{Loader-Lock hazards and unsafe DLL unmapping:} Performing initialization inside \texttt{DllMain} deadlocks under the Windows OS Loader Lock, while calling \texttt{FreeLibraryAndExitThread} while a render thread still executes inside a hook trampoline causes immediate host crashes.
 \end{enumerate}
 
-We present \textbf{Vespera}, an open-source Windows x64 C++20 runtime engine that cleanly separates reusable systems infrastructure from thin, hot-reloadable game adapters. Our contributions are:
+Prior offline pointer-analysis work (\texttt{mem-pointer-lab}~\cite{li2026mempointerlab_preprint}) addresses the \emph{offline} half of this pipeline by locating lightly obfuscated heap variables and recovering ASLR-invariant multi-level pointer chains on unmodified 64-bit 3D engines (e.g., exact 5-level C++ \texttt{Node3D::Transform3D} chains on live Godot~4.3-stable). This paper closes the full pipeline by presenting \textbf{Vespera}, a modular Windows x64 C++20 runtime and SDK that consumes recovered pointer chains at runtime to retrofit unmodified single-player binaries into live multiplayer systems without rewriting underlying infrastructure.
+
+Our primary contributions are:
 \begin{itemize}
-    \item \textbf{Zero-singleton modular architecture} (Section~\ref{sec:arch}): All subsystems are owned by an explicit \texttt{RuntimeContext} with \texttt{Result<T>} error propagation and RAII hook/transport handles, enabling deterministic teardown.
-    \item \textbf{VAD-region read cache with SEH \texttt{PAGE\_GUARD} re-arming} (Section~\ref{sec:probe}): Combining a 16-slot user-space region cache with SEH exception eviction and automatic \texttt{PAGE\_GUARD} re-arming yields a 10.1$\times$--14.8$\times$ microbenchmark speedup and an 8.3$\times$ callback speedup on live Godot~4.3 without compromising host guard-page invariants.
-    \item \textbf{Lock-free \texttt{NetBridge}, epoch-fenced \texttt{SceneTransitionBarrier}, and Quiescent Clean Unload} (Sections~\ref{sec:net}--\ref{sec:lifecycle}): Dual 64B-aligned SPSC rings isolate the game thread (8.0\,$\mu$s p50 vs.\ 63.0\,$\mu$s direct sync), an epoch-fenced barrier achieves 0 deadlocks across 300 fault-injected trials, and a 7-step quiescent detach protocol achieves 100\% survival across 70 combined inject/unload cycles.
-    \item \textbf{Comprehensive evaluation and real-engine validation} (Section~\ref{sec:eval}): We evaluate Vespera across microbenchmarks, synthetic fault injection, a dual C++/Lua 60\,Hz target, and an unmodified 64-bit \textbf{Godot~4.3-stable} 3D scene running at 300\,FPS.
+    \item \textbf{Zero-singleton architecture with fail-safe 7-step Clean Unload} (Section~\ref{sec:arch}): An explicit \texttt{RuntimeContext} ownership model combining Loader-Lock-safe bootstrapping, Dekker \texttt{seq\_cst} callback draining, and quiescent-barrier unmapping verified across 50/50 synthetic and 20/20 live Godot~4.3 reload cycles with zero host crashes.
+    \item \textbf{Fault-invalidated VAD-region read cache with SEH \texttt{PAGE\_GUARD} re-arming} (Section~\ref{sec:memory_hook}): Eliminates per-read \texttt{VirtualQuery} kernel transitions while preserving \texttt{PAGE\_GUARD} semantics even on stale cache hits, yielding 10.1$\times$--14.8$\times$ microbenchmark speedups and cutting live Godot~4.3 Host callback cost by 7.2$\times$--8.3$\times$ (1.95\% $\to$ 0.26\% of a 300\,FPS frame).
+    \item \textbf{Dual-mode lock-free SPSC \texttt{NetBridge} and epoch-fenced \texttt{SceneTransitionBarrier}} (Section~\ref{sec:net_sync}): Decouples networking from frame loops (2.5$\times$--6.0$\times$ P99 reduction, eliminating 6.2\% spurious ENet drops), supports interchangeable ENet UDP and Steamworks P2P backends, and guarantees deadlock-free 3-node scene synchronization across 300 fault-injection trials.
+    \item \textbf{Dual-tier hot-reload extensibility and tri-target cross-engine validation} (Sections~\ref{sec:script} and~\ref{sec:eval}): Shadow-copy C++ DLL plugins (1.58\,ms reload) and sandboxed Lua~5.4/Sol2 scripts (0.08\,ms reload) validated across (i) a native Win32 C++ testbed, (ii) unmodified \textbf{Godot~4.3-stable} (OpenGL~3.3), and (iii) an implemented architectural refactoring of a commercial \textbf{Unity~6000.3 IL2CPP} title.
 \end{itemize}
 
-\emph{Ethical Scope:} Vespera is designed exclusively for cooperative retrofitting of single-player games, legacy software instrumentation, and automated QA diagnostics. It provides no anti-cheat bypass, kernel driver, or obfuscation-evasion mechanisms and must not be used to tamper with competitive online titles.
+\emph{Ethical Scope:} Vespera is designed exclusively for single-player game preservation, cooperative retrofitting, and non-invasive instrumentation of self-owned or open-source software. All experiments target our own C++ testbed, open-source Godot~4.3 scenes, and a legally owned single-player Steam title; Vespera never targets competitive online games and contains no anti-cheat bypass mechanisms.
 
 % =============================================================================
-\section{System Architecture}
+\section{Background and System Challenges}
+\label{sec:bg}
+% =============================================================================
+
+General-purpose dynamic binary instrumentation (DBI) engines such as Pin~\cite{luk2005pin} and DynamoRIO~\cite{bruening2003dynamorio} recompile basic blocks via JIT translation, incurring substantial runtime overhead that disrupts 60--300\,FPS 3D rendering loops. Frida~\cite{frida} provides flexible JavaScript instrumentation via Gum, yet lacks built-in lock-free game networking, dual-channel state synchronization, and deterministic scene-barrier protocols. Conversely, game-specific plugin frameworks such as BepInEx~\cite{bepinex} excel within Unity's managed/IL2CPP boundary but cannot attach to native C++ engines (Godot, Unreal, custom Win32 binaries).
+
+Building a native x64 multiplayer retrofitting engine must therefore reconcile four OS-level and distributed-systems constraints:
+\begin{enumerate}
+    \item \textbf{Windows Loader Lock:} Inside \texttt{DllMain(DLL\_PROCESS\_ATTACH)}, the OS holds a process-wide loader lock~\cite{russinovich2017windows}. Spawning \texttt{std::thread}, initializing loggers, loading secondary DLLs, or calling \texttt{SteamAPI\_Init()} inside \texttt{DllMain} risks immediate deadlock.
+    \item \textbf{Zero-exception host boundaries:} Unwinding C++ exceptions across MSVC SEH frames or third-party graphics drivers (\texttt{d3d11.dll}, \texttt{opengl32.dll}) terminates the host process. Every subsystem interface must use explicit value-or-error returns (\texttt{Result<T>}) and isolate SEH \texttt{\_\_try/\_\_except} in plain-C translation units to avoid MSVC C2712 unwinding conflicts.
+    \item \textbf{Rendering/game-thread timing sensitivity:} Even modest 100--300\,$\mu$s spikes on the render thread degrade frame pacing in high-refresh-rate 3D games~\cite{claypool2006latency,glazer2015multiplayer}, while blocking socket calls distort transport RTT estimators.
+    \item \textbf{Safe runtime detachment:} Classic RCU-style quiescent state detection~\cite{mckenney2001rcu} is mandatory before unmapping an injected DLL; otherwise, a thread preempted inside a detour will resume into unmapped memory upon \texttt{FreeLibraryAndExitThread}.
+\end{enumerate}
+
+% =============================================================================
+\section{Vespera Architecture and Lifecycle Model}
 \label{sec:arch}
 % =============================================================================
 
 \begin{figure*}[t]
-    \centering
-    \includegraphics[width=\textwidth]{figures/fig1_architecture.pdf}
-    \caption{Vespera system architecture. The Game Thread executes non-blocking frame hooks, memory probes, adapter logic, and \texttt{StateSyncBus} updates; the lock-free \texttt{NetBridge} SPSC rings isolate it from asynchronous \texttt{ITransport} polling on the Network Thread. \texttt{RuntimeContext} orchestrates 7-step quiescent Clean Unload.}
-    \label{fig1:arch}
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_architecture.pdf}
+\caption{Vespera system architecture: strict separation between the unmodified target process (left), zero-singleton \texttt{RuntimeContext} core (center), and lock-free SPSC-decoupled network subsystem (right), validated across native Win32 C++, unmodified Godot~4.3 OpenGL~3.3, and commercial Unity~6 IL2CPP.}
+\label{fig:arch}
 \end{figure*}
 
-Figure~\ref{fig1:arch} illustrates Vespera's architecture. Unlike monolithic mod templates that rely on global singletons, Vespera encapsulates all runtime state inside \texttt{vespera::RuntimeContext}, structured across four namespaces:
-\begin{itemize}
-    \item \texttt{vespera::memory}: Abstracts in-process (\texttt{LocalMemoryAccessor}) and cross-process (\texttt{ExternalMemoryAccessor}) memory access behind \texttt{IMemoryAccessor}, paired with an AVX2/SSE2 \texttt{PatternScanner}, \texttt{PointerChain}, and \texttt{MemoryWatcher}.
-    \item \texttt{vespera::hook}: Wraps \texttt{SafetyHook}~\cite{safetyhook} inline detours and VTable slot patching with per-hook \texttt{InFlightGuard} atomic counters, plus concrete render/tick hosts (\texttt{Dx11FrameHost}, \texttt{OpenGlFrameHost}, \texttt{GenericTickHost}).
-    \item \texttt{vespera::net}: Provides \texttt{ITransport} backends (\texttt{ENetTransport}~\cite{enet}, \texttt{SteamP2PTransport}~\cite{steamworks}, and a deterministic \texttt{LoopbackTransport} with programmable loss/delay/jitter), decoupled via \texttt{NetBridge} and \texttt{StateSyncBus}.
-    \item \texttt{vespera::script}: Exposes \texttt{IGameAdapter} for shadow-copied C++ plugin DLLs and sandboxed Lua/Sol2~\cite{sol2} scripts.
-\end{itemize}
+Fig.~\ref{fig:arch} illustrates Vespera's four-namespace architecture (\texttt{vespera::memory}, \texttt{vespera::hook}, \texttt{vespera::net}, \texttt{vespera::script}). Unlike typical modding SDKs that rely on global singletons, every subsystem is instantiated and owned in deterministic declaration order by a single \texttt{vespera::RuntimeContext} object, receiving dependencies exclusively by reference or factory injection (\texttt{RuntimeFactories}). All public APIs return a lightweight C++20 \texttt{vespera::Result<T>} and compile warning-free under MSVC \texttt{/std:c++20 /W4 /WX}.
 
-To avoid MSVC C2712 errors (mixing SEH \texttt{\_\_try/\_\_except} with C++ object unwinding) and C++23 dependency constraints, Vespera compiles strictly under \texttt{/std:c++20 /W4 /WX}, isolates SEH memory primitives in pure-C translation units (\texttt{seh\_guard.c}), and propagates errors via a zero-exception \texttt{vespera::Result<T>} type.
+\subsection{Loader-Lock-Safe Initialization and 7-Step Clean Unload}
 
-% =============================================================================
-\section{Runtime Memory Probe and VAD-Region Caching}
-\label{sec:probe}
-% =============================================================================
+When \texttt{vespera\_injector.exe} injects \texttt{vespera\_runtime.dll} via \texttt{CreateRemoteThread(LoadLibraryW)}, \texttt{DllMain} executes strictly two Win32 operations: \texttt{DisableThreadLibraryCalls} and raw \texttt{CreateThread} launching \texttt{bootstrap\_thread\_proc}. The bootstrap thread owns the sole \texttt{std::unique\_ptr<RuntimeContext>} on its stack frame, reads configuration from \texttt{\%VESPERA\_CONFIG\%} (or adjacent \texttt{vespera.ini}), constructs all subsystems, and attaches the frame-loop hook \emph{last} so the game thread never observes a partially initialized runtime.
 
-\subsection{AVX2/SSE2 Pattern Scanning and Pointer Chains}
-To locate dynamic anchors without PDB symbols, \texttt{PatternScanner} compiles IDA-style signatures with byte wildcards (\texttt{?}/\texttt{??}) into value/mask vectors and dispatches at runtime to AVX2 (32\,B/iter), SSE2 (16\,B/iter), or scalar kernels, with RIP-relative instruction target resolution. Recovered ASLR-invariant chains~\cite{li2026mempointerlab} are evaluated every frame via \texttt{PointerChain::resolve()} and monitored for state deltas by \texttt{MemoryWatcher}.
+Clean Unload is triggered either interactively (\texttt{VK\_END} hotkey) or deterministically via a per-PID Win32 event (\texttt{Local\textbackslash VesperaShutdown\_<pid>}). Algorithm~\ref{alg:unload} formalizes the 7-step teardown. Crucially, Step~1 executes a Dekker-style sequentially consistent (\texttt{seq\_cst}) handshake between \texttt{shutdown\_requested} and an active-callback counter \texttt{busy}; Steps~4--5 then detach the hook and wait for \texttt{HookManager::in\_flight} (managed by RAII \texttt{InFlightGuard} at every detour entry) to reach zero plus a 50\,ms grace margin. If quiescence cannot be guaranteed within 2,000\,ms, Vespera intentionally aborts unmapping and exits the bootstrap thread via \texttt{ExitThread(1)}---preferring a benign module leak over an unmapped-code crash.
 
-\subsection{The Real-Engine VAD Amplification Trap}
-In small synthetic test processes, pre-validating every in-process read with \texttt{VirtualQuery} before calling SEH-guarded \texttt{memcpy} costs only $\sim$0.25\,$\mu$s. However, when profiling Vespera inside an unmodified \textbf{Godot 4.3-stable} process (166\,MiB heap, 300\,FPS OpenGL~3.3), we observed that each \texttt{VirtualQuery} call surged \textbf{22$\times$} to $\sim$5.5\,$\mu$s due to kernel-mode VAD tree traversal. Consequently, resolving a 5-level \texttt{Node3D} chain on the host cost 12.5\,$\mu$s, inflating the host frame callback to 65.7\,$\mu$s mean (10$\times$ higher than the client's 6.0\,$\mu$s, which only wrote on incoming packets).
-
-Simply deleting \texttt{VirtualQuery} and relying on raw SEH is unsafe: on Windows, reading a \texttt{PAGE\_GUARD} page triggers \texttt{EXCEPTION\_GUARD\_PAGE} and \emph{atomically clears} the \texttt{PAGE\_GUARD} bit, silently disarming stack guard pages or engine trap pages.
-
-\subsection{VAD-Region Read Cache with SEH Guard Re-Arming}
-Algorithm~\ref{alg:vad_cache} presents our solution inside \texttt{LocalMemoryAccessor}. Each accessor instance maintains a 16-entry ring of validated readable spans \texttt{CachedSpan} protected by a \texttt{std::shared\_mutex} (zero global state). On a read, a shared lock checks whether $[a, a+n)$ falls within a cached non-executable, non-guard span; on a hit, \texttt{vsp\_seh\_memcpy\_ex} copies directly in user space with zero syscalls. If the host OS or game re-protects or frees a cached page in the interim, SEH catches \texttt{EXCEPTION\_GUARD\_PAGE} (evicting the slot and calling \texttt{rearm\_guard\_page()} via \texttt{VirtualProtect} to restore \texttt{PAGE\_GUARD}) or \texttt{EXCEPTION\_ACCESS\_VIOLATION} (evicting the slot) and returns \texttt{AccessDenied}. Writes never consult the read cache.
-
-\begin{algorithm}[t]
-\caption{VAD-Cached Safe Read with SEH Guard Re-Arming}
-\label{alg:vad_cache}
-\begin{algorithmic}[1]
-\REQUIRE Target address $a$, length $n$, output buffer $out$
-\ENSURE \texttt{Result<void>} (Ok or \texttt{AccessDenied})
-\IF{$a < \text{kNullLimit}$ \OR $[a, a+n)$ wraps or exceeds user space}
-    \RETURN \texttt{OutOfBounds}
-\ENDIF
-\STATE \textbf{shared\_lock} $M_{\text{cache}}$: search 16-slot ring for span $[b, e) \supseteq [a, a+n)$
-\IF{cache hit \AND \texttt{!span.touches\_code}}
-    \STATE $(ok, \text{exc}) \leftarrow \texttt{vsp\_seh\_memcpy\_ex}(out, a, n)$ \COMMENT{Pure-C SEH}
-    \IF{$ok$} \RETURN \texttt{Ok} \ENDIF
-    \STATE \textbf{unique\_lock} $M_{\text{cache}}$: evict slot $[b, e)$
-    \IF{$\text{exc} == \texttt{EXCEPTION\_GUARD\_PAGE}$}
-        \STATE \texttt{rearm\_guard\_page}($a$) \COMMENT{Restore \texttt{PAGE\_GUARD} bit}
-    \ENDIF
-    \RETURN \texttt{AccessDenied}
-\ENDIF
-\STATE Validate $[a, a+n)$ via \texttt{VirtualQuery}; reject \texttt{PAGE\_GUARD} / \texttt{NOACCESS}
-\IF{valid \AND \texttt{!touches\_code}}
-    \STATE \textbf{unique\_lock} $M_{\text{cache}}$: insert contiguous span $[b, e)$
-\ENDIF
-\STATE \RETURN \texttt{vsp\_seh\_memcpy\_ex}($out, a, n$)
-\end{algorithmic}
-\end{algorithm}
-
-% =============================================================================
-\section{Thread-Isolated Networking and Scene Barrier}
-\label{sec:net}
-% =============================================================================
-
-\subsection{Lock-Free \texttt{NetBridge} and Dual Backends}
-Vespera isolates the game thread from network I/O via \texttt{NetBridge}, which owns a dedicated Network Thread and two cache-line-aligned (64\,B) wait-free Single-Producer Single-Consumer (SPSC) ring buffers: an outbound ring (Game $\to$ Net) and an inbound ring (Net $\to$ Game). On each frame tick, the game thread drains inbound packets and enqueues dirty state updates in $O(1)$ without mutexes or syscalls. The Network Thread polls \texttt{ITransport} (\texttt{ENetTransport} for low-latency UDP, \texttt{SteamP2PTransport} for AppID 480 NAT-traversed relay, or \texttt{LoopbackTransport} for deterministic fault injection).
-
-\subsection{Epoch-Fenced \texttt{SceneTransitionBarrier}}
-In cooperative mods, uncoordinated level transitions cause peers to apply state packets from the previous scene into newly allocated objects. \texttt{StateSyncBus} pairs a dirty-tracked key-value store with an epoch-fenced \texttt{SceneTransitionBarrier} (inspired by consensus epoch fencing~\cite{lamport1998parttime}). Each transition increments a monotonic \texttt{epoch\_id}; packets carrying an older epoch are dropped. Peers transition through \texttt{InWorld} $\to$ \texttt{Preparing} $\to$ \texttt{Loading} $\to$ \texttt{Ready} $\to$ \texttt{InWorld}. If a peer disconnects mid-transition, the quorum is recomputed immediately; if a peer stalls past a configurable timeout, the barrier aborts, drops stale epoch messages, and rolls back cleanly without deadlocking.
-
-% =============================================================================
-\section{Hot-Reloadable Adapters and Quiescent Unload}
-\label{sec:lifecycle}
-% =============================================================================
-
-\subsection{Dual Adapter Model: C++ DLLs and Lua/Sol2}
-Game-specific logic implements \texttt{IGameAdapter} (\texttt{on\_attach}, \texttt{on\_tick}, \texttt{on\_scene\_change}, \texttt{on\_detach}). Vespera supports two interchangeable backends:
-\begin{itemize}
-    \item \textbf{Native C++ Plugin DLLs}: Loaded via shadow-copying to a temporary file so the original DLL can be recompiled and hot-reloaded live without Windows file-lock errors.
-    \item \textbf{Sandboxed Lua/Sol2 Scripts}: Exposes \texttt{vespera.memory}, \texttt{vespera.pointer\_chain}, \texttt{vespera.watch}, and \texttt{vespera.sync} to concise scripts ($\sim$68\,LoC), tracking all registered watches and callbacks so script reload/unload leaves zero dangling hooks.
-\end{itemize}
-
-\subsection{7-Step Quiescent Clean Unload}
-Injected via \texttt{CreateRemoteThread(LoadLibraryW)} (with \texttt{DllMain} spawning a dedicated bootstrap thread to avoid OS Loader Lock deadlocks), \texttt{RuntimeContext} executes a deterministic 7-step shutdown (Algorithm~\ref{alg:unload}) whenever the unload hotkey (\texttt{END}) or programmatic trigger fires. Every hooked trampoline increments an atomic \texttt{InFlightGuard} counter on entry and decrements on exit; \texttt{HookManager} spins until all active detour invocations drain before restoring original bytes and freeing the module via \texttt{FreeLibraryAndExitThread}.
-
-\begin{algorithm}[t]
-\caption{7-Step Quiescent Clean Unload Protocol}
+\begin{algorithm}[!t]
+\caption{Dekker-Handshaked 7-Step Clean Unload Protocol}
 \label{alg:unload}
+\footnotesize
 \begin{algorithmic}[1]
-\STATE Set atomic \texttt{unload\_requested} flag; halt new hook registrations
-\STATE Detach active \texttt{IGameAdapter} (C++ plugin or Lua host); clear watches
-\STATE Disable all inline/VTable hooks via \texttt{HookManager}
-\STATE Wait until all \texttt{InFlightGuard} counters reach $0$ (quiescent barrier)
-\STATE Restore original prologue bytes / VTable slots and flush instruction cache
-\STATE Stop \texttt{NetBridge}, drain SPSC rings, and join Network Thread
-\STATE Destroy \texttt{RuntimeContext} and invoke \texttt{FreeLibraryAndExitThread}
+\REQUIRE Bootstrap thread owning \texttt{RuntimeContext} $R$, module handle $H$
+\STATE \textbf{// Game-thread detour entry (concurrent):}
+\STATE \quad Acquire \texttt{InFlightGuard}(\texttt{hooks.in\_flight})
+\STATE \quad \textbf{if} $\text{load}_{\text{seq\_cst}}(\text{shutdown\_req})$ \textbf{then return} \COMMENT{fast bypass}
+\STATE \quad $\text{fetch\_add}_{\text{seq\_cst}}(\text{busy}, 1)$; \textbf{if} $\text{load}_{\text{seq\_cst}}(\text{shutdown\_req})$ \textbf{then} $\text{fetch\_sub}(\text{busy}, 1)$; \textbf{return}
+\STATE \quad Execute \texttt{StateSyncBus} $\to$ \texttt{MemoryWatcher} $\to$ Adapters; $\text{fetch\_sub}_{\text{seq\_cst}}(\text{busy}, 1)$
+\STATE \textbf{// Step 1 (Bootstrap):} $\text{store}_{\text{seq\_cst}}(\text{shutdown\_req}, \text{true})$; wait until $\text{busy} = 0$ (2\,s timeout)
+\STATE \textbf{if} $\text{busy} \neq 0$ \textbf{then} log critical; \textbf{return} \texttt{ExitThread(1)} \COMMENT{fail-safe keep-mapped}
+\STATE \textbf{// Step 2:} \texttt{NetBridge::stop()} (join \texttt{jthread}); \texttt{ITransport::shutdown()}
+\STATE \textbf{// Step 3:} Unload \texttt{LuaScriptHost} \& \texttt{HotReloadPluginLoader} (\texttt{on\_detach()})
+\STATE \textbf{// Step 4:} \texttt{IFrameLoopHost::detach()} (restore target prologue / VTable)
+\STATE \textbf{// Step 5:} $q \leftarrow \texttt{HookManager::wait\_until\_quiescent}(2000)$; \texttt{Sleep(50)}
+\STATE \textbf{// Step 6:} \textbf{if} $q$ \textbf{then} destroy $R$ \& flush logs \textbf{else} release $R$ (keep mapped)
+\STATE \textbf{// Step 7:} \textbf{if} $q$ \textbf{then} \texttt{FreeLibraryAndExitThread}($H$, 0) \textbf{else} \texttt{ExitThread}(1)
 \end{algorithmic}
 \end{algorithm}
+
+% =============================================================================
+\section{Core Subsystems}
+\label{sec:subsystems}
+% =============================================================================
+
+\subsection{Non-Invasive Memory Probing and Rendering Hooks}
+\label{sec:memory_hook}
+
+\texttt{vespera::memory} unifies in-process (\texttt{LocalMemoryAccessor}) and cross-process (\texttt{ExternalMemoryAccessor}) memory access behind \texttt{IMemoryAccessor}. \texttt{PatternScanner} compiles IDA-style wildcard signatures with automatic first-anchor selection and dispatches across runtime-detected AVX2 (32\,B/iter), SSE2 (16\,B/iter), and scalar kernels, accompanied by RIP-relative displacement resolution. \texttt{PointerChain} caches module base addresses and performs allocation-free multi-level dereferencing, while \texttt{MemoryWatcher} maintains pre-allocated byte snapshots to detect state changes with zero heap allocations on the game-thread hot path.
+
+\textbf{VAD-Region Read Cache with SEH \texttt{PAGE\_GUARD} Re-Arming.}
+As detailed in Section~\ref{sec:eval_vad}, our initial \texttt{LocalMemoryAccessor} validated every read via \texttt{VirtualQuery} before copying inside a pure-C SEH wrapper (\texttt{vsp\_seh\_memcpy}). Profiling live Godot~4.3 revealed that kernel VAD-tree traversal inflates \texttt{VirtualQuery} by 22$\times$ in large 3D engine address spaces. Simply deleting \texttt{VirtualQuery} and relying solely on SEH is unsafe on Windows: reading a \texttt{PAGE\_GUARD} page strips its one-shot guard bit, breaking host stack expansion or tripwire pages.
+
+We resolve this tension with a per-instance, thread-safe (\texttt{std::shared\_mutex}) 16-slot \emph{VAD-region read cache} storing validated contiguous readable spans $[\text{begin}, \text{end})$. Cache misses invoke \texttt{VirtualQuery} and refuse uncommitted, no-access, or \texttt{PAGE\_GUARD} pages before touching them. Cache hits bypass the kernel syscall completely while still executing inside \texttt{vsp\_seh\_memcpy\_ex}, which captures both the SEH exception code and faulting address. If the host game frees or re-protects a cached span mid-frame, SEH catches the fault, evicts all overlapping cache entries, and---whenever the exception code equals \texttt{EXCEPTION\_GUARD\_PAGE}---calls \texttt{rearm\_guard\_page()} via \texttt{VirtualProtect} to restore \texttt{PAGE\_GUARD} immediately. Writes are never cached and always perform a fresh \texttt{VirtualQuery} plus \texttt{FlushInstructionCache} on executable pages.
+
+\textbf{RAII Hooks and Multi-API Frame Loop Hosts.}
+\texttt{vespera::hook} wraps SafetyHook~\cite{safetyhook} inline detours (with process thread-freezing during code patching) and \texttt{VirtualProtect}-guarded VTable hooks inside move-only RAII handles. Three concrete \texttt{IFrameLoopHost} backends target diverse engines: \texttt{Dx11FrameHost} (probes \texttt{IDXGISwapChain::Present} via a temporary hidden \texttt{ProbeWindow} with hardware-to-\texttt{WARP} fallback and tears down all probe objects before hooking), \texttt{OpenGlFrameHost} (\texttt{wglSwapBuffers}/\texttt{SwapBuffers}), and \texttt{GenericTickHost} (exported or pattern-scanned loop function).
+
+\subsection{Lock-Free Network Bridge and Epoch-Fenced State Bus}
+\label{sec:net_sync}
+
+\texttt{vespera::net} abstracts packet delivery behind \texttt{ITransport}, supporting \texttt{EnetTransport} (UDP with reference-counted Winsock lifetime), \texttt{SteamP2PTransport} (\texttt{ISteamMatchmaking} lobbies + \texttt{ISteamNetworkingMessages} P2P), and \texttt{LoopbackTransport} augmented with a deterministic seeded \texttt{LinkProfile} (one-way delay, jitter, loss, reordering, and reliable retransmission simulation).
+
+\textbf{Dual-Mode SPSC \texttt{NetBridge}.}
+\texttt{NetBridge} connects the game thread and a dedicated \texttt{std::jthread} network thread through two 64-byte cache-line-padded lock-free SPSC ring buffers (\texttt{game\_to\_net\_} and \texttt{net\_to\_game\_})~\cite{lamport1983specifying}. An auto-reset Win32 wake event plus high-resolution waitable timer avoids busy spinning, while a bounded inbound overflow backlog prevents dropping reliable control packets during transient game-thread stalls. For hosts that already pump SteamAPI on the main thread, \texttt{pump\_on\_game\_thread=true} switches seamlessly into synchronous single-thread pumping. Wait-free \texttt{LatencySampler} rings record microsecond percentiles (P50/P95/P99/Max) with zero hot-path allocation.
+
+\textbf{Dual-Channel \texttt{StateSyncBus} and \texttt{SceneTransitionBarrier}.}
+Every frame uses a compact 13-byte little-endian header: \texttt{[MsgType:1B][Epoch:4B][KeyOrSceneId:4B][PayloadLen:4B]}. High-frequency state updates travel on Channel~1 (\texttt{Unreliable}), whereas scene control frames (\texttt{SceneBegin}, \texttt{SceneReady}, \texttt{SceneCommit}, \texttt{SceneAbort}) travel on Channel~0 (\texttt{Reliable}). Algorithm~\ref{alg:barrier} specifies the star-topology \texttt{SceneTransitionBarrier}, enforcing monotonic epoch fencing, dynamic disconnect quorum recalculation, and timeout abort recovery.
+
+\begin{algorithm}[!t]
+\caption{Epoch-Fenced \texttt{SceneTransitionBarrier} Coordinator}
+\label{alg:barrier}
+\footnotesize
+\begin{algorithmic}[1]
+\REQUIRE Online peer set $O$, current state $S \in \{\text{InWorld}, \text{Trans}, \text{Wait}\}$, epoch $e$, timeout $\tau$
+\STATE \textbf{On} \textsc{BeginTransition}($\text{scene}$): \COMMENT{Host allocates monotonic epoch}
+\STATE \quad $e \leftarrow e + 1$; $S \leftarrow \text{Trans}$; $W \leftarrow O$; $R \leftarrow \emptyset$; $\text{local\_ready} \leftarrow \text{false}$; $t_0 \leftarrow \text{now}()$
+\STATE \quad \textsc{BroadcastReliable}(\texttt{Ch0}, \texttt{SceneBegin}, $e$, $\text{scene}$)
+\STATE \textbf{On} \textsc{LocalSceneLoaded}($\text{scene}$):
+\STATE \quad $\text{local\_ready} \leftarrow \text{true}$; $S \leftarrow \text{Wait}$
+\STATE \quad \textbf{if} Host \textbf{then} \textsc{CheckQuorum}() \textbf{else} \textsc{SendReliable}(\text{host}, \texttt{Ch0}, \texttt{SceneReady}, $e$, $\text{scene}$)
+\STATE \textbf{On} \textsc{RecvControl}($p$, $\text{type}$, $e_{\text{msg}}$, $\text{scene}$):
+\STATE \quad \textbf{if} $e_{\text{msg}} \neq e$ \OR $S = \text{InWorld}$ \textbf{then} $\text{stale\_dropped} \mathrel{+}= 1$; \textbf{return}
+\STATE \quad \textbf{if} Host \AND $\text{type} = \texttt{SceneReady}$ \textbf{then} $R \leftarrow R \cup \{p\}$; \textsc{CheckQuorum}()
+\STATE \quad \textbf{if} Client \AND $\text{type} \in \{\texttt{SceneCommit}, \texttt{SceneAbort}\}$ \textbf{then} $S \leftarrow \text{InWorld}$; notify listeners
+\STATE \textbf{On} \textsc{PeerDisconnected}($p$):
+\STATE \quad $O \leftarrow O \setminus \{p\}$; $W \leftarrow W \setminus \{p\}$
+\STATE \quad \textbf{if} Host \AND $S \neq \text{InWorld}$ \textbf{then} \textsc{CheckQuorum}() \COMMENT{dynamic quorum avoids deadlock}
+\STATE \quad \textbf{if} Client \AND $p = \text{host}$ \textbf{then} $S \leftarrow \text{InWorld}$; notify \texttt{host\_lost}
+\STATE \textbf{On} \textsc{TickTimeout}():
+\STATE \quad \textbf{if} Host \AND $S \neq \text{InWorld}$ \AND $\text{now}() - t_0 \ge \tau$ \textbf{then} \textsc{BroadcastReliable}(\texttt{SceneAbort}, $e$); $S \leftarrow \text{InWorld}$
+\STATE \textbf{Procedure} \textsc{CheckQuorum}():
+\STATE \quad \textbf{if} $\text{local\_ready}$ \AND $W \subseteq R$ \textbf{then} \textsc{BroadcastReliable}(\texttt{SceneCommit}, $e$, $\text{scene}$); $S \leftarrow \text{InWorld}$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Two-Tier Hot-Reloadable Extensibility}
+\label{sec:script}
+
+Per-game memory layouts and sync rules live in external adapters via \texttt{vespera::script}: (1) \texttt{HotReloadPluginLoader} loads ABI-checked C++ \texttt{IGameAdapter} DLLs by shadow-copying the DLL and \texttt{.pdb} to a unique temporary directory so the original file stays unlocked for live rebuilds; (2) \texttt{LuaScriptHost} embeds Lua~5.4/Sol2~\cite{sol2} with \texttt{io}/\texttt{os}/\texttt{package} disabled and wraps every script invocation in \texttt{sol::protected\_function} for complete fault isolation.
 
 % =============================================================================
 \section{Experimental Evaluation}
 \label{sec:eval}
 % =============================================================================
 
-All experiments were conducted on Windows x64 (MSVC 2022, \texttt{/O2 /std:c++20}), and all 84 Catch2 unit and integration tests pass 100\%.
+All experiments ran on Windows~11 x64 (24-thread AVX2 CPU, MSVC~14.44 Release x64, \texttt{/O2 /std:c++20 /W4 /WX}). All \textbf{84/84 automated Catch2 tests} pass in both Release and Debug builds.
 
-\subsection{Memory Probe \& VAD Cache Microbenchmarks}
+\subsection{Memory Probing and SIMD Signature Micro-Benchmarks}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.94\textwidth]{figures/fig2_memory_simd.pdf}
+\caption{Micro-benchmarks of \texttt{vespera::memory}: (a) scalar, SSE2, and AVX2 masked IDA signature scanning throughput across 16/64\,MiB buffers and 8\,B/24\,B wildcard signatures; (b) per-call latency (p50/p95/p99, log scale) of 4-level \texttt{PointerChain::resolve()} and \texttt{MemoryWatcher::poll()} (1, 16, and 64 watches) with VAD-region read caching enabled.}
+\label{fig:mem}
+\end{figure*}
+
+Fig.~\ref{fig:mem}(a) evaluates \texttt{PatternScanner::find\_in\_buffer} over pseudo-random 16\,MiB and 64\,MiB buffers with 8\,B and 24\,B wildcard signatures. AVX2 accelerates 24\,B scanning to \textbf{9.14\,GiB/s} (3.76$\times$ over scalar 2.43\,GiB/s at 16\,MiB) and \textbf{7.66\,GiB/s} (3.05$\times$ at 64\,MiB; peaking at 13.22\,GiB/s on quiet single-benchmark runs). Fig.~\ref{fig:mem}(b) shows post-cache probe latency: 4-level \texttt{PointerChain::resolve()} executes in \textbf{126.6\,ns} p50 (143.6\,ns mean), while \texttt{MemoryWatcher::poll()} completes in \textbf{159.4\,ns} for 1 watch, \textbf{2.52\,$\mu$s} for 16 watches, and \textbf{9.94\,$\mu$s} for 64 concurrent 4-level watches---all with zero hot-path heap allocations.
+
+\subsection{Thread Decoupling and Weak-Network Transport Trade-offs}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.94\textwidth]{figures/fig3_net_bridge_impairment.pdf}
+\caption{\texttt{vespera::net} evaluation: (a) 60\,Hz Game-Thread networking cost comparing direct synchronous ENet calls vs.\ SPSC-decoupled \texttt{NetBridge} (600 frames, 64\,B packets); (b) Reliable vs.\ Unreliable RTT (p50/p99) and round-trip delivery rate under deterministic loss and delay profiles.}
+\label{fig:net}
+\end{figure*}
+
+Fig.~\ref{fig:net}(a) quantifies decoupling over localhost ENet (600 frames at 60\,Hz, 64\,B packets). At 1 packet/frame, direct synchronous ENet incurs 63\,$\mu$s p50 / \textbf{205\,$\mu$s p99}, whereas \texttt{NetBridge} drops Game-Thread cost to 8\,$\mu$s p50 / \textbf{34\,$\mu$s p99} (\textbf{6.0$\times$ p99 reduction}); at 8 packets/frame, p99 drops from 177\,$\mu$s to \textbf{70\,$\mu$s (2.5$\times$)}. Crucially, direct synchronous ENet at 1 packet/frame recovered only \textbf{563/600 echoes (6.2\% unintended localhost loss)} because 16.7\,ms frame polling caused ENet to overestimate RTT and throttle unreliable sends; \texttt{NetBridge} restored \textbf{600/600 (100\%)} delivery.
+
+Fig.~\ref{fig:net}(b) contrasts Reliable and Unreliable delivery under seeded impairments (1,000 pings, 128\,B). Under 10\% packet loss and 50$\pm$10\,ms one-way delay, Unreliable RTT stays flat at \textbf{109.9\,ms} (80.8\% round-trip delivery, matching $0.9^2=81\%$), whereas retransmission and head-of-line blocking push Reliable RTT p50 to \textbf{545.4\,ms} (p99 \textbf{777.5\,ms}, $\approx 5\times$ higher), justifying Vespera's dual-channel design.
+
+\subsection{Epoch-Fenced Scene Transition Barrier Fault Injection}
+
 \begin{figure}[t]
-    \centering
-    \includegraphics[width=\columnwidth]{figures/fig2_memory_simd.pdf}
-    \caption{(a) PatternScanner throughput across 16/64\,MiB buffers (up to 9.14\,GiB/s, 3.76$\times$ AVX2 speedup). (b) PointerChain (4-level) and MemoryWatcher (1/16/64 watches) latency with VAD caching.}
-    \label{fig2:memory}
-\end{figure}
-
-Figure~\ref{fig2:memory} summarizes M1/M5 microbenchmarks (\texttt{memory\_hook\_bench.csv}). \texttt{PatternScanner} reaches 9.14\,GiB/s (3.76$\times$ over scalar) on 24-byte wildcard signatures in 16\,MiB buffers and 7.65\,GiB/s (3.05$\times$) in 64\,MiB buffers. With VAD caching enabled, 4-level \texttt{PointerChain::resolve()} achieves 126.6\,ns p50 (539.1\,ns p99), and \texttt{MemoryWatcher::poll()} scales linearly from 159.4\,ns (1 watch) to 9.94\,$\mu$s (64 watches).
-
-\subsection{Thread Isolation \& Transport Impairment}
-\begin{figure}[t]
-    \centering
-    \includegraphics[width=\columnwidth]{figures/fig3_net_bridge_impairment.pdf}
-    \caption{(a) Game-thread frame cost: direct ENet I/O vs.\ lock-free \texttt{NetBridge}. (b) Reliable vs.\ unreliable delivery and RTT under simulated packet loss and delay.}
-    \label{fig3:net}
-\end{figure}
-
-As shown in Figure~\ref{fig3:net} (\texttt{bridge\_isolation.csv}, \texttt{transport\_impairment.csv}), isolating ENet polling onto the Network Thread cuts game-thread p50 cost from 63.0\,$\mu$s to \textbf{8.0\,$\mu$s} (7.9$\times$) and p99 from 205.0\,$\mu$s to \textbf{34.0\,$\mu$s} (6.0$\times$) at 1 packet/frame, while eliminating packet drops (600/600 echoes received vs.\ 563/600). At 8 packets/frame, p50 drops from 67.0\,$\mu$s to 16.0\,$\mu$s. Under 10\% loss and 50\,ms one-way delay, reliable mode maintains 100\% delivery (at 545.4\,ms p50 RTT due to retransmissions), whereas unreliable mode bounds p50 RTT to 109.9\,ms at 80.8\% delivery---confirming the value of per-property channel selection in \texttt{StateSyncBus}.
-
-\subsection{Epoch-Fenced SceneTransitionBarrier}
-\begin{figure}[t]
-    \centering
-    \includegraphics[width=\columnwidth]{figures/fig4_scene_barrier.pdf}
-    \caption{3-node \texttt{SceneTransitionBarrier} convergence latency across 6 fault scenarios (50 trials each; 0 deadlocks across 300 trials).}
-    \label{fig4:barrier}
+\centering
+\includegraphics[width=0.96\columnwidth]{figures/fig4_scene_barrier.pdf}
+\caption{Three-node \texttt{SceneTransitionBarrier} convergence across 6 fault scenarios (50 trials each, 300 trials total, concurrent 60\,Hz Unreliable state traffic): 0 deadlocks across every scenario.}
+\label{fig:barrier}
 \end{figure}
 
 \begin{table}[t]
 \centering
-\caption{3-Node SceneTransitionBarrier Evaluation (50 Trials/Scenario)}
+\caption{3-Node \texttt{SceneTransitionBarrier} Fault Injection (50 Trials/Scenario)}
 \label{tab:barrier}
 \resizebox{\columnwidth}{!}{%
-\begin{tabular}{lrrrrr}
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
 \toprule
-Scenario & Commit & Abort & Deadlock & p50 (ms) & p99 (ms) \\
+Scenario & Commit & Abort & Dead- & p50 & p99 & Stale & Retry \\
+(60\,Hz bg traffic) & (/50) & (/50) & lock & (ms) & (ms) & Drop & OK \\
 \midrule
-Clean & 50 & 0 & 0 & 114.0 & 152.0 \\
-5\% loss, 20\,ms delay & 50 & 0 & 0 & 189.0 & 282.0 \\
-10\% loss, 50\,ms delay & 50 & 0 & 0 & 314.0 & 561.0 \\
-Asymmetric load & 50 & 0 & 0 & 502.0 & 502.0 \\
-Peer disconnect & 50 & 0 & 0 & 150.0 & 154.0 \\
-Timeout abort + recov. & 0 & 50 & 0 & 2025.0 & 2027.0 \\
+Clean link & 50 & 0 & 0 & 114 & 152 & 0 & -- \\
+5\% loss, 20$\pm$5\,ms & 50 & 0 & 0 & 189 & 282 & 0 & -- \\
+10\% loss, 50$\pm$10\,ms & 50 & 0 & 0 & 314 & 561 & 0 & -- \\
+Asym.\ load (50/500\,ms) & 50 & 0 & 0 & 502 & 502 & 0 & -- \\
+Peer drop mid-trans. & 50 & 0 & 0 & 150 & 154 & 0 & -- \\
+Timeout abort (2\,s) & 0 & 50 & 0 & 2,025 & 2,027 & \textbf{50} & \textbf{50/50} \\
 \bottomrule
 \end{tabular}%
 }
 \end{table}
 
-Figure~\ref{fig4:barrier} and Table~\ref{tab:barrier} (\texttt{scene\_barrier\_eval.csv}) report 300 fault-injected trials across 6 scenarios. Every scenario records \textbf{0 deadlocks}; mid-transition peer disconnects converge in 150\,ms p50, and all 50 timeout-abort trials drop stale epoch packets and recover cleanly (50/50 recovery commits).
+Table~\ref{tab:barrier} and Fig.~\ref{fig:barrier} evaluate Algorithm~\ref{alg:barrier} on a 3-node cluster (300 trials total, concurrent 60\,Hz Unreliable traffic): \textbf{zero deadlocks occurred}. Even under 10\% loss / 50\,ms jitter, 50/50 transitions committed (p50 314\,ms); asymmetric 50/500\,ms loads converged in 502\,ms; mid-transition client drops dynamically recalculated quorum (50/50 in 150\,ms); and 2\,s timeout aborts safely rejected 50/50 delayed stale-epoch \texttt{SceneReady} frames before committing 50/50 subsequent retries.
 
-\subsection{Dual Adapters, Case Study, and Hot-Unload Stress}
-\begin{figure}[t]
-    \centering
-    \includegraphics[width=\columnwidth]{figures/fig5_adapter_e2e_unload.pdf}
-    \caption{(a) Live 60\,Hz frame cost and adapter LoC (baseline vs.\ C++ DLL vs.\ Lua). (b) 50-cycle alternating C++/Lua inject and Clean Unload times.}
-    \label{fig5:e2e}
-\end{figure}
+\subsection{Adapter Overhead and 50-Cycle Live Clean Unload Stress}
 
-\begin{table}[t]
+\begin{figure*}[t]
 \centering
-\caption{Adapter Overhead, Reload Latency, and LoC Comparison}
-\label{tab:adapter}
-\resizebox{\columnwidth}{!}{%
-\begin{tabular}{lrrrr}
-\toprule
-Adapter / System & LoC & Tick p50 ($\mu$s) & Tick p99 ($\mu$s) & Reload p50 (ms) \\
-\midrule
-Prior ad-hoc mod & $\sim$1,800+ & --- & --- & N/A (restart) \\
-\texttt{dummy\_coop.dll} (C++) & 120 & 26.8 & 81.5 & 1.575 \\
-\texttt{dummy\_coop.lua} (Lua) & \textbf{68} & 55.9 & 133.0 & \textbf{0.081} \\
-\texttt{godot4\_coop.lua} (Godot 4.3) & \textbf{68} & \textbf{7.1} & 50.0 & \textbf{0.081} \\
-\bottomrule
-\end{tabular}%
-}
-\end{table}
+\includegraphics[width=0.94\textwidth]{figures/fig5_adapter_e2e_unload.pdf}
+\caption{End-to-end adapter overhead and reliability on live Win32 C++ \texttt{dummy\_game.exe}: (a) 60\,Hz tick cost comparing uninjected baseline, C++ plugin (120 LoC), and Lua script (68 LoC), with isolated adapter and hot-reload micro-metrics inset; (b) 50 consecutive alternating C++/Lua inject--run--Clean Unload cycles (50/50 alive, 0 crashes).}
+\label{fig:e2e}
+\end{figure*}
 
-Table~\ref{tab:adapter} and Figure~\ref{fig5:e2e} (\texttt{e2e\_frame\_overhead.csv}, \texttt{script\_overhead.csv}, \texttt{clean\_unload\_stress.csv}) compare Vespera adapters against a prior monolithic single-game co-op mod. Vespera reduces game-specific code by \textbf{15$\times$--26$\times$} (68--120\,LoC vs.\ $\sim$1,800+ LoC). In isolated reload benchmarks, Lua scripts hot-reload in 0.081\,ms p50 (19.4$\times$ faster than C++ shadow-copied DLLs at 1.575\,ms). Across 50 alternating C++/Lua inject/unload cycles on a live 60\,Hz target, Vespera achieves \textbf{50/50} clean unloads ($\sim$100\,ms) and \textbf{100\%} target survival.
+In isolated 600-frame microbenchmarks, Native C++ DLL adapters cost \textbf{2.6\,$\mu$s} p50 vs.\ \textbf{3.8\,$\mu$s} p50 for Lua~5.4/Sol2, while Lua hot-reloads \textbf{19.5$\times$ faster} (0.08\,ms vs.\ 1.58\,ms). Fig.~\ref{fig:e2e}(a) evaluates live dual-process injection into 60\,Hz \texttt{dummy\_game.exe}: uninjected ticks average 1.64\,$\mu$s; C++ \texttt{dummy\_coop.dll} (120 LoC) averages \textbf{34.68\,$\mu$s} (\textbf{0.21\%} of 16.67\,ms), and Lua \texttt{dummy\_coop.lua} (68 LoC) averages \textbf{62.42\,$\mu$s} (\textbf{0.37\%}). Across \textbf{50 consecutive alternating C++/Lua inject--run--unload cycles} (Fig.~\ref{fig:e2e}(b)), \textbf{50/50 succeeded} with 0 crashes and 0 lingering modules (inject p50 \textbf{2.29\,ms}, unload p50 \textbf{100.9\,ms}).
 
-\subsection{Live Godot 4.3-stable Validation \& VAD Cache Ablation}
-\begin{figure}[t]
-    \centering
-    \includegraphics[width=\columnwidth]{figures/fig6_godot4_real_engine.pdf}
-    \caption{Live 300\,FPS Godot 4.3-stable validation: (a) 10-step 3D coordinate sync (0.0000 error); (b) Host-to-client sync latency (1.6--3.2\,ms); (c) 20/20 Clean Unload survival.}
-    \label{fig6:godot}
-\end{figure}
+\subsection{Real 3D Engine Validation (Godot~4.3) and VAD-Cache Discovery}
+\label{sec:eval_vad}
 
-\begin{figure}[t]
-    \centering
-    \includegraphics[width=\columnwidth]{figures/fig7_vad_cache_ablation.pdf}
-    \caption{VAD-region read cache ablation: (a) 10.1$\times$--14.8$\times$ microbenchmark speedup; (b) 8.3$\times$ p50 / 7.2$\times$ mean callback speedup on live Godot 4.3.}
-    \label{fig7:vad}
-\end{figure}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/fig6_godot4_real_engine.pdf}
+\caption{Closed-loop validation on unmodified stock \textbf{Godot~4.3-stable} (OpenGL~3.3, 40 3D NPCs, 300\,FPS) using 5-level \texttt{Node3D} chains in a 68-LoC Lua script: (a) 10-step 3D position synchronization (max $|\text{err}| = 0$); (b) cross-process hook-to-write latency (median 2.24\,ms) and real frame cost (0.26\%--0.27\%); (c) 20/20 consecutive Clean Unload cycles with live OpenGL rendering preserved.}
+\label{fig:godot}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.94\textwidth]{figures/fig7_vad_cache_ablation.pdf}
+\caption{Ablation of the fault-invalidated VAD-region read cache with SEH \texttt{PAGE\_GUARD} re-arming: (a) 10.1$\times$--14.8$\times$ probe speedups in microbenchmarks; (b) 7.2$\times$--8.3$\times$ Host callback reduction on live 300\,FPS Godot~4.3-stable (1.95\% $\to$ 0.26\% of frame budget).}
+\label{fig:vad}
+\end{figure*}
 
 \begin{table}[t]
 \centering
 \caption{VAD-Region Read Cache Ablation (Before vs.\ After)}
 \label{tab:vad}
 \resizebox{\columnwidth}{!}{%
-\begin{tabular}{lrrr}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrr@{}}
 \toprule
-Metric & Baseline & VAD Cache & Speedup \\
+Workload / Real-Engine Metric & Per-Read \texttt{VQ} & VAD Cache & Speedup \\
 \midrule
-4-level \texttt{PointerChain} p50 & 1,276.6\,ns & \textbf{126.6\,ns} & \textbf{10.1$\times$} \\
-\texttt{MemoryWatcher} (1 / 16 / 64) p50 & 2.04 / 34.0 / 147.3\,$\mu$s & \textbf{0.16 / 2.52 / 9.94\,$\mu$s} & \textbf{12.8--14.8$\times$} \\
-Godot 4.3 Host callback p50 & 58.7\,$\mu$s & \textbf{7.1\,$\mu$s} & \textbf{8.3$\times$} \\
-Godot 4.3 Host callback mean & 65.7\,$\mu$s & \textbf{9.12\,$\mu$s} & \textbf{7.2$\times$} \\
-Godot 4.3 Frame budget (300\,FPS) & 1.95\% & \textbf{0.26\%} & \textbf{7.4$\times$} \\
+4-lvl \texttt{PointerChain::resolve} (p50) & 1,276.6\,ns & \textbf{126.6\,ns} & \textbf{10.1$\times$} \\
+\texttt{MemoryWatcher::poll} (1 watch, p50) & 2.04\,$\mu$s & \textbf{0.16\,$\mu$s} & \textbf{12.8$\times$} \\
+\texttt{MemoryWatcher::poll} (16 watches, p50) & 34.00\,$\mu$s & \textbf{2.52\,$\mu$s} & \textbf{13.5$\times$} \\
+\texttt{MemoryWatcher::poll} (64 watches, p50) & 147.29\,$\mu$s & \textbf{9.94\,$\mu$s} & \textbf{14.8$\times$} \\
+\midrule
+Godot~4.3 Host callback (p50) & 58.70\,$\mu$s & \textbf{7.10\,$\mu$s} & \textbf{8.3$\times$} \\
+Godot~4.3 Host callback (mean) & 65.70\,$\mu$s & \textbf{9.12\,$\mu$s} & \textbf{7.2$\times$} \\
+Godot~4.3 Host frame budget (300\,FPS) & 1.95\% & \textbf{0.26\%} & \textbf{7.4$\times$} \\
+Godot~4.3 Client callback (mean) & 12.73\,$\mu$s & \textbf{9.29\,$\mu$s} & 1.4$\times$ \\
 \bottomrule
 \end{tabular}%
 }
 \end{table}
 
-Finally, we injected Vespera into two unmodified 64-bit \textbf{Godot 4.3-stable} instances running a 3D scene at $\sim$300\,FPS via \texttt{OpenGlFrameHost} (\texttt{wglSwapBuffers}) and a 68-LoC \texttt{godot4\_coop.lua} script using 5-level \texttt{Node3D} pointer chains~\cite{li2026mempointerlab}. As shown in Figure~\ref{fig6:godot} (\texttt{godot4\_e2e\_eval.csv}, \texttt{godot4\_clean\_unload.csv}), all 10 trajectory steps synchronize with \textbf{0.0000} absolute error at 1.6--3.2\,ms host-to-client latency, and all \textbf{20/20} inject/unload cycles leave Godot alive and rendering. Figure~\ref{fig7:vad} and Table~\ref{tab:vad} quantify the impact of our VAD-region read cache: host callback overhead drops from 65.7\,$\mu$s (1.95\% frame budget) to \textbf{9.12\,$\mu$s} (\textbf{0.26\%} frame budget), matching the client's 0.27\% budget while preserving \texttt{PAGE\_GUARD} semantics.
+We launched two unmodified stock \texttt{Godot\_v4.3-stable\_win64.exe}~\cite{godot4} processes (126.8\,MiB binary, OpenGL~3.3, 40 \texttt{CharacterBody3D} NPCs, $\approx 166$\,MiB heap, $\approx 300$\,FPS) and injected \texttt{vespera\_runtime.dll} with \texttt{OpenGlFrameHost} (\texttt{wglSwapBuffers}) and a \textbf{68-LoC Lua adapter} (\texttt{godot4\_coop.lua}) configured verbatim with 5-level \texttt{Node3D::Transform3D} chains recovered offline~\cite{li2026mempointerlab_preprint}.
+
+\textbf{Discovery and Ablation of Windows VAD-Tree Scaling.}
+Initial profiling surfaced a 10$\times$ Host/Client asymmetry: Host callbacks averaged \textbf{65.7\,$\mu$s} (58.7\,$\mu$s p50, 1.95\% of a 3.33\,ms frame) while Client averaged 12.7\,$\mu$s. Instrumentation traced this to \texttt{VirtualQuery} scaling 22$\times$ slower ($\approx 5.5\,\mu$s vs.\ $0.25\,\mu$s) in Godot's large VAD tree. Enabling our 16-slot VAD-region cache with SEH \texttt{PAGE\_GUARD} re-arming (Table~\ref{tab:vad} and Fig.~\ref{fig:vad}) reduced Godot~4.3 Host callbacks to \textbf{7.1\,$\mu$s p50 (8.3$\times$)} and \textbf{9.12\,$\mu$s mean (7.2$\times$, 0.26\% of frame budget)}, matching Client's 0.27\%.
+
+Across 10 scripted moves (Fig.~\ref{fig:godot}), Client's live C++ \texttt{local\_transform.x} and \texttt{global\_transform.x} synced with \textbf{0.0000 absolute error} and \textbf{1.60--3.17\,ms} hook-to-write latency (median 2.24\,ms). Across \textbf{20 consecutive Clean Unload cycles} on live rendering Godot~4.3, 20/20 succeeded (inject 2.08--3.52\,ms, unload p50 101.6\,ms) with OpenGL rendering intact.
+
+\subsection{Industrial Transferability: \texttt{Silver Pines Coop} v1.0.0}
+\label{sec:eval_silver}
+
+\begin{table*}[t]
+\centering
+\caption{Cross-Engine Adapter Reuse and Industrial Transferability Summary}
+\label{tab:reuse}
+\resizebox{\textwidth}{!}{%
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Target / Engine & Host Attachment API & Adapter / Refactoring & Empirical Verification & Game-Side LoC \\
+\midrule
+\texttt{dummy\_game} (Win32 C++) & \texttt{GenericTickHost} & \texttt{dummy\_coop.dll} (C++ plugin) & 50/50 Clean Unloads, 0.21\% of 60\,Hz frame & 120 LoC \\
+\texttt{dummy\_game} (Win32 C++) & \texttt{GenericTickHost} & \texttt{dummy\_coop.lua} (Lua~5.4) & 50/50 Clean Unloads, 0.37\% of 60\,Hz frame & 68 LoC \\
+Godot~4.3-stable (C++ OpenGL~3.3) & \texttt{wglSwapBuffers} & \texttt{godot4\_coop.lua} (Lua~5.4) & 20/20 Clean Unloads, 0.26\% of 300\,FPS frame, 0 err & 68 LoC \\
+\midrule
+\emph{Silver Pines} v0.7.0 (Unity~6 IL2CPP) & BepInEx~6 IL2CPP & Monolithic \texttt{SteamNetManager} (C\#) & 0 offline net unit tests (requires live Unity) & 5,603 LoC (41.0\% infra) \\
+\emph{Silver Pines} \textbf{v1.0.0} (Unity~6 IL2CPP) & BepInEx~6 IL2CPP & \textbf{Vespera-layered C\# refactor} & \textbf{48/48 offline tests, 131/131 compat, live OK} & \textbf{793 LoC pure .NET core} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+To validate architectural transferability to managed commercial titles, a production Unity~6000.3.15f1 IL2CPP co-op mod (\texttt{Silver Pines Coop}~\cite{silverpinescoop}) was refactored into \textbf{v1.0.0} directly along Vespera's layer boundaries (Table~\ref{tab:reuse}). Eliminating the 1,137-LoC monolithic \texttt{SteamNetManager} and 100-LoC \texttt{LocalLink} yielded a 793-LoC pure .NET \texttt{Net/Core} library (\texttt{ITransport}, \texttt{SpscQueue}, dual-mode \texttt{NetBridge}, \texttt{CoopSession}), three pluggable transports, and a 63-LoC \texttt{CoopHost} MonoBehaviour. The refactor preserved \textbf{100\% byte-identical Protocol~6 wire compatibility}, unlocked \textbf{48/48 offline .NET unit tests}, passed \textbf{131/131} IL2CPP metadata compatibility checks, and passed \textbf{live dual-instance verification} inside Steam build \texttt{26489514} with zero runtime errors (UDP network-thread bridging, room sync, bidirectional teleportation, 81,573-character full save-progress transfer with level reload, and clean disconnect).
 
 % =============================================================================
-\section{Related Work}
+\section{Threats to Validity, Related Work, and Conclusion}
+\label{sec:conclusion}
 % =============================================================================
 
-General-purpose dynamic binary instrumentation frameworks such as Pin~\cite{luk2005pin} and DynamoRIO~\cite{bruening2003dynamorio} target instruction-level analysis and incur prohibitive overhead for 300\,FPS rendering loops. Lightweight detour libraries such as SafetyHook~\cite{safetyhook} provide safe instruction relocation, which Vespera extends with \texttt{InFlightGuard} quiescence, render-loop hosts, and clean unloading. On the networking side, ENet~\cite{enet} and Steamworks P2P~\cite{steamworks} provide transport primitives that Vespera unifies behind \texttt{NetBridge} and \texttt{StateSyncBus}. Finally, Vespera directly complements offline pointer-chain localization~\cite{li2026mempointerlab}, turning recovered chains into an online, thread-isolated multiplayer runtime.
+\textbf{Limitations:} Single-player physics and AI state machines remain locally simulated per peer unless explicitly hooked; star-topology hosting lacks host migration; native C++ plugins require matching CRT builds (whereas Lua scripts remain compiler-agnostic); and Vespera targets unprotected user-mode Windows x64 binaries.
 
-% =============================================================================
-\section{Conclusion}
-% =============================================================================
+\textbf{Related Work:} Binary detouring~\cite{hunt1999detours,safetyhook} and DBI toolkits~\cite{luk2005pin,bruening2003dynamorio,frida} provide low-level interception without frame-budget-aware multiplayer networking or epoch-fenced scene barriers. Game networking studies~\cite{bernier2001latency,claypool2006latency,glazer2015multiplayer} assume source access, whereas Vespera delivers lock-free dual-channel synchronization and safe hot-unloading for unmodified binaries, complementing managed loaders such as BepInEx~\cite{bepinex}.
 
-Vespera demonstrates that non-invasive multiplayer retrofitting for closed-source 3D games can be engineered as a reusable, crash-free C++20 runtime rather than disposable one-off hacks. By pairing a VAD-region read cache with SEH \texttt{PAGE\_GUARD} re-arming, lock-free SPSC transport isolation, an epoch-fenced scene barrier, and 7-step quiescent unloading, Vespera achieves sub-0.3\% frame overhead on live 300\,FPS Godot~4.3 with 100\% hot-unload survival.
+\textbf{Conclusion:} Vespera decouples safe memory probing, rendering-loop hooking, lock-free networking, and hot-reloadable scripting for non-invasive multiplayer retrofitting of unmodified 3D games. By resolving Windows VAD-tree scaling (7.2$\times$--14.8$\times$), isolating game threads via SPSC rings (2.5$\times$--6.0$\times$ lower P99, 0\% spurious ENet loss), enforcing deadlock-free epoch-fenced scene barriers (0/300 deadlocks), and guaranteeing Dekker-handshaked Clean Unload (70/70 live cycles with 0 crashes), Vespera closes the loop from offline pointer recovery~\cite{li2026mempointerlab_preprint} to live cross-engine cooperative gameplay.
 
 \bibliographystyle{IEEEtran}
-\bibliography{refs}
+\bibliography{refs_anonymous}
 
 \end{document}
