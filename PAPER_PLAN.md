@@ -1,67 +1,49 @@
-# Vespera — IEEE Paper Master Plan & Milestone 5 Evaluation Spec (`PAPER_PLAN.md`)
+# Vespera — Paper Master Plan & Evaluation Matrix (`PAPER_PLAN.md`)
 
 ## 1. Research Positioning & Continuity with Paper 1 (`mem-pointer-lab`)
 
 - **Author & Affiliation**: Siyuan Li, China University of Mining and Technology (`sii@cumt.edu.cn`)
-- **Paper 1 (Predecessor, cited directly)**:
+- **Predecessor (Paper 1, cited directly)**:
   *Efficient Dynamic Memory Identification and Multi-Level Pointer Chain Localization for Modern 3D Game Engines via CSR Graphs and Asymmetric Bidirectional Pruning*, Zenodo Preprint DOI `10.5281/zenodo.24587442` / Software DOI `10.5281/zenodo.24586921` (`mem-pointer-lab`).
-- **Paper 2 (This Work — `Vespera`)**:
-  - **Working Title**: *Vespera: Non-Invasive Runtime Memory Probing and Multiplayer Retrofitting for Unmodified Single-Player 3D Games*
-  - **Target Venues**: IEEE Transactions on Games (ToG) / IEEE Conference on Games (CoG) / Software: Practice and Experience (SPE) / ICSE-SEIP or Tool Track.
-  - **Core Closed-Loop Story**: Paper 1 solves *offline* external pointer-chain discovery on stripped 64-bit 3D engines (recovering `"Godot_v4.3-stable_win64.exe"+0x7E38260 -> [0x3F0, 0x98, 0x58, 0x10, 0x424/0x454]` on unmodified Godot 4.3-stable). **Paper 2 (`Vespera`) closes the full loop**: consuming those recovered ASLR-invariant pointer chains at runtime to non-invasively retrofit unmodified single-player binaries into live multiplayer sessions—decoupling rendering-thread hooking, lock-free networking, epoch-fenced scene barriers, and hot-reloadable C++/Lua adapters so developers never rewrite engine plumbing per game.
+- **This Work (Paper 2 — `Vespera`)**:
+  - **Title (Aligned with `paper/qrs2027/main_qrs.tex`)**: *Vespera: A Non-Invasive Runtime Instrumentation and State-Synchronization Architecture for Unmodified 3D Engines*
+  - **Primary Target Venues**: **IEEE QRS 2027** (Software Quality, Reliability, and Security — Research / Reliability Track) and **Software: Practice and Experience (SPE)** (journal extension).
+  - **Core Scientific Focus (Reliability-First Framing)**: Rather than presenting an ad-hoc feature collection, Vespera focuses on **three empirical runtime-reliability pathologies** observed inside unmodified, multi-gigabyte 3D engines—(1) Windows kernel VAD-tree traversal amplification (22×–4,715×) and dynamic heap-reclaim cache penetration (+140% probe cost), (2) 60 Hz frame-loop coupling to UDP congestion control (6.2% spurious drops), and (3) mid-session DLL unmapping races under co-resident third-party D3D12 hooks—together with four code-enforced **Fail-Closed Safety & Non-Destructive Invariants**. Cooperative multiplayer retrofitting is scoped explicitly as the primary downstream case study (Godot 4.3 & Unity 6 IL2CPP), while commercial DX12 evaluations (*Jusant*, *Devil May Cry 5*) remain strictly read-only runtime diagnostics.
 
-## 2. Empirical Motivation: Retrospective Audit of `silver-pines-coop` (Unity 6000.3 IL2CPP)
+## 2. Empirical Motivation: Retrospective Audit of `Silver Pines Coop` (Unity 6 IL2CPP)
 
-Measured directly on `silver-pines-coop/src` (v0.7.0, 22 C# files, non-blank/non-comment LoC):
+Measured on `silver-pines-coop/src` (v0.7.0, 22 C# files, 5,603 non-blank/non-comment LoC):
 
 | Subsystem Category | Files | LoC | Share | Reusable Across Engines? |
 | :--- | :--- | ---: | ---: | :--- |
-| Transport & Steamworks P2P (`Net/`, `Steam/`) | `SteamNetManager.cs` (1,137), `SteamCallbackPump.cs` (123), `SteamNative.cs` (94), `Packets.cs` (98) | 1,452 | 25.9% | No (coupled to BepInEx/C#) |
-| Runtime Hooks & Low-Level Probing (`Game/`, `Plugin.cs`) | `Plugin.cs` (138), `Il2CppRaw.cs` (226), `SaveLoadHook.cs` (142), `GameAccess.cs` (88), `FocusPauseHook.cs` (45) | 639 | 11.4% | No (Unity IL2CPP only) |
-| Local Multi-Instance Harness (`LocalTest/`) | `LocalLink.cs` (100), `TestWindow.cs` (105) | 205 | 3.7% | No |
-| **Subtotal: Non-Game Infrastructure Absorbed by Vespera** | **10 files** | **2,296** | **41.0%** | **Replaced by `vespera_core` + backends** |
-| Game-Specific Sync Logic (`Sync/`) | 12 files (`WorldSync`, `SaveSync`, `ProgressSync`, `FollowSync`, `LocalPlayer`, `Puppet`, etc.) | 3,307 | 59.0% | Game-specific |
+| Transport & Steamworks P2P (`Net/`, `Steam/`) | 4 files | 1,452 | 25.9% | No (coupled to BepInEx/C#) |
+| Runtime Hooks & Low-Level Probing (`Game/`, `Plugin.cs`) | 5 files | 639 | 11.4% | No (Unity IL2CPP only) |
+| Local Multi-Instance Harness (`LocalTest/`) | 2 files | 205 | 3.7% | No |
+| **Subtotal: Non-Game Infrastructure Absorbed by Vespera** | **10 files** | **2,296** | **41.0%** | **Replaced by Vespera layered architecture** |
+| Game-Specific Sync Logic (`Sync/`) | 12 files | 3,307 | 59.0% | Game-specific |
 | **Total (`silver-pines-coop` v0.7.0)** | **22 files** | **5,603** | **100.0%** | — |
 
-In contrast, Vespera's reusable engine (`vespera_core` + backends + runtime DLL + injector = 7,237 LoC) reduces per-game adapter effort to **120 LoC (C++ `dummy_coop.dll`)**, **68 LoC (Lua `dummy_coop.lua`)**, and **~55–70 LoC (Lua `godot4_coop.lua`)** across completely different native/3D targets.
+Refactoring `Silver Pines Coop` into **v1.0.0** along Vespera's layer boundaries extracted a **793-LoC pure .NET `Net/Core`** + **63-LoC `CoopHost`**, unlocking **48/48 offline unit tests**, **131/131 IL2CPP metadata checks**, and live dual-instance verification (Steam build `26489514`, 100% Protocol 6 wire compatibility). On native C++ targets, per-game adapters shrink to **68–120 LoC**.
 
-## 3. IEEEtran Paper Outline & Figure/Table Mapping
+## 3. Paper Structure & Strict CSV / Figure Mapping (`results/` ↔ `paper/figures/`)
 
-1. **Section I: Introduction** — Problem of retrofitting closed-source/unmodified single-player games into co-op; 41% duplicated plumbing in `silver-pines-coop`; 4 key contributions; Ethical Scope statement (strictly single-player preservation/co-op retrofitting & self-owned/open-source binaries, zero anti-cheat bypass).
-2. **Section II: Background & System Challenges** — Loader Lock constraints in DLL injection; 60Hz game-loop vs UDP congestion control mismatch; black-box scene transition dangling pointers & deadlocks; safe unmapping (`FreeLibraryAndExitThread`) races.
-3. **Section III: Vespera Architecture & Lifecycle Model** — Architecture diagram (`Fig. 1`); zero-singleton `RuntimeContext`; `DllMain` bootstrap + Dekker `seq_cst` 7-step Clean Unload protocol (`Algorithm 1` / state flow).
-4. **Section IV: Core Subsystems**
-   - A. `vespera::memory` & `vespera::hook`: SEH-isolated safe reads, AVX2/SSE2 IDA pattern scanner, zero-alloc `PointerChain` & `MemoryWatcher`, SafetyHook inline + VTable RAII + DX11/OpenGL/GenericTick hosts.
-   - B. `vespera::net`: Dual-backend `ITransport` (ENet UDP / Steamworks P2P AppID 480) + lock-free SPSC `NetBridge` + dual-channel separation.
-   - C. `StateSyncBus` & Epoch-Fenced `SceneTransitionBarrier`: Formal state machine (`InWorld -> Transitioning -> WaitingForPeers -> InWorld`), dynamic disconnect quorum recalculation, timeout abort & stale-epoch fencing (`Algorithm 2`).
-   - D. `vespera::script`: Shadow-copy ABI-checked C++ DLL hot-reload vs sandboxed Lua 5.4 / Sol2 fault-isolated scripting.
-5. **Section V: Comprehensive Evaluation**
-   - **Exp 1 — Memory & Probe Micro-Benchmarks (`Fig. 2`, `bench_m5/memory_hook_bench.csv`)**: AVX2 vs SSE2 vs Scalar IDA pattern scanning throughput (GiB/s) + 4-level `PointerChain` / `MemoryWatcher` latency (ns).
-   - **Exp 2 — Thread Decoupling & Weak-Network Transport (`Fig. 3`, `bench_m2/bridge_isolation.csv` + `bench_m2/transport_impairment.csv`)**: 2.5×–6.0× P99 Game Thread jitter reduction + elimination of ENet 6.2% spurious frame-rate congestion drops; Reliable vs Unreliable latency blow-up (5× at 10% loss) justifying dual channels.
-   - **Exp 3 — Epoch-Fenced Scene Barrier Fault Injection (`Table I` / `Fig. 4`, `bench_m3/scene_barrier_eval.csv`)**: 3-node 300-trial matrix (0 deadlocks, 100% convergence under 10% loss/50ms jitter, asymmetric 50/500ms loads, mid-transition disconnect, timeout abort + stale-epoch drop + 50/50 recovery).
-   - **Exp 4 — Adapter Overhead & Live E2E Clean Unload (`Fig. 5`, `bench_m3/script_overhead.csv` + `bench_m4/e2e_frame_overhead.csv` + `bench_m4/clean_unload_stress.csv`)**: 2.6 μs Native vs 3.8 μs Lua micro-cost; 0.21%–0.37% of 60Hz frame budget live; 20× faster Lua hot-reload; 50/50 consecutive zero-crash Clean Unload cycles.
-   - **Exp 5 — Real 3D Engine Validation & Industrial Case Study (`Fig. 6` & `Table II`, `bench_m5/godot4_e2e_eval.csv` + `bench_m5/godot4_clean_unload.csv` + `silver-pines-coop` LoC table)**:
-     - Live unmodified **`Godot_v4.3-stable_win64.exe`** (OpenGL 3.3, 40 NPCs, ~166 MiB heap) retrofitted into 2-instance synchronized 3D multiplayer using Paper 1's exact 5-level C++ pointer chain + ~60-LoC Lua script (`godot4_coop.lua`): live 3D position sync accuracy/latency, real 3D frame-time overhead (< 1%), and 20/20 Clean Unload survival!
-     - Retrospective comparison with `silver-pines-coop` (5,603 LoC Unity IL2CPP mod vs Vespera adapter LoC).
-6. **Section VI: Threats to Validity, Limitations & Ethics** — Anti-cheat scope boundary, C++ ABI compiler matching for native plugins, star-topology host bottleneck, single-player physics determinism limits.
-7. **Section VII: Related Work & Conclusion** — DBI (Pin/DynamoRIO/Frida), game modding frameworks (BepInEx/Reloaded-II/SKSE), custom co-op mods (Skyrim Together/Subnautica Nitrox), and Paper 1 (`mem-pointer-lab`).
+All numerical claims in `README.md`, `README_zh.md`, and `paper/qrs2027/main_qrs.tex` map 1-to-1 to archived CSVs in `results/`:
 
----
+| Section / Experiment | Artifact CSV(s) in `results/` | Figure / Table | Key Verified Result |
+| :--- | :--- | :--- | :--- |
+| **Sec. III–V: Architecture, Safe-Read Cache & Fail-Closed Safety** | 90 Catch2 tests (GitHub Actions Windows CI) | `Fig. 1`, `Alg. 1–2` | 16-slot VAD cache + SEH `PAGE_GUARD` re-arming + 100 ms negative cache + 3-fail circuit breaker + 7-step Clean Unload + exit-code-4 refusal-stop |
+| **Exp 1: Memory Probe & SIMD Microbenchmarks** | `memory_hook_bench.csv`, `vad_baseline_memory_hook_bench.csv` | `Fig. 2`, `Fig. 7`, `Tab. III` | AVX2 scan up to 9.14 GiB/s; VAD cache cuts 4-level chain p50 by **10.1×** (126.6 ns) and 64-watch poll by **14.8×** |
+| **Exp 2: External DBI Baseline (Vespera vs. Frida 16.7.19)** | `frida_vs_vespera_frame.csv`, `frida_vs_vespera_lifecycle.csv` | `Tab. II` (`tab:frida`) | On identical 60 Hz `dummy_game_tick`: Vespera C++ (13.8 µs p50) is **3.4× faster** than Frida unchecked 16-read (46.8 µs) and **103.1× faster** than Frida range-checked safe 16-read (1,422.7 µs); 20/20 clean unload survival on both |
+| **Exp 3: Thread Decoupling & Weak-Network Transport** | `bridge_isolation.csv`, `transport_impairment.csv` | `Fig. 3` | SPSC `NetBridge` cuts game-thread p50 **7.9×** (63 → 8.0 µs) and p99 **6.0×** (205 → 34 µs), eliminating 6.2% spurious ENet drops |
+| **Exp 4: Epoch-Fenced Scene Barrier Fault Injection** | `scene_barrier_eval.csv` | `Fig. 4`, `Tab. I` | 300 3-node trials across 6 fault scenarios: **0 deadlocks**, 50/50 timeout recovery & stale-epoch drop |
+| **Exp 5: Adapter Overhead & 50-Cycle Live Unload** | `script_overhead.csv`, `e2e_frame_overhead.csv`, `clean_unload_stress.csv` | `Fig. 5`, `Tab. II` | Lua 19.5× faster hot-reload (0.081 vs. 1.575 ms); **50/50** Clean Unloads (mean 104.4 ms, 95% CI `[101.3, 109.7]`) |
+| **Exp 6: Open-Source Godot 4.3-stable (Tier 1 Reproducible)** | `godot4_e2e_eval.csv`, `vad_baseline_godot4_e2e_eval.csv`, `godot4_clean_unload.csv` | `Fig. 6`, `Fig. 7` | 300 FPS OpenGL 3.3, 68-LoC Lua consuming Paper 1's 5-level chains: **0.0000** sync error, VAD cache **8.3× p50 / 7.2× mean** (1.95% → 0.26% frame budget), **20/20** Clean Unloads (95% CI `[100.7, 108.3]` ms) |
+| **Exp 7: Commercial UE5 DX12 (*Jusant*, 8.1 GiB, 22.3k VADs)** | `ue5_jusant_eval.csv`, `ue5_jusant_clean_unload.csv` | `Fig. 8` | 5.96× AVX2 `.text` scan (4.33 GiB/s), **17.1× p50 / 427× mean / 4,715× p99** VAD cache (204.6 µs → 43.4 ns), 0.09% of 105.6 FPS frame, **15/15** Clean Unloads (95% CI `[128.4, 143.3]` ms) |
+| **Exp 8: Commercial RE Engine DX12 (*Devil May Cry 5*, 10.4 GiB)** | `reengine_dmc5_*_eval.csv`, `reengine_dmc5_*_clean_unload.csv` | `Fig. 9` | Co-resident with REFramework: up to 13.6× SIMD scan (8.81 GiB/s peak), **17.4× p50 / 126× mean** VAD cache, **53/53** Clean Unloads (95% CI `[123.0, 133.1]` ms; **138/138 combined**); 60 s combat steady-state ablation (4.42 vs. 4.25 µs p50, 0.20% frame) + controlled `VirtualFree` fault injection (**799 → 1 `VirtualQuery`**, ~800×) |
+| **Exp 9: Industrial Transferability (Unity 6 IL2CPP)** | `silver-pines-coop` v1.0.0 audit & live Steam build `26489514` | `Tab. IV` | 48/48 offline .NET tests, 131/131 IL2CPP checks, live dual-instance UDP + 81,573-char save sync |
 
-## 4. Milestone 5 (M5): Paper Evaluation Pack (Claude CLI Implementation Scope)
+## 4. Two-Tier Reproducibility & Host Specification
 
-### Files to Implement
-1. **OpenGL Render Hook Backend (`backends/hook_render/`)**:
-   - `backends/hook_render/include/vespera/hook/opengl_frame_host.hpp`
-   - `backends/hook_render/src/opengl_frame_host.cpp`（基于 `opengl32.dll!wglSwapBuffers` + `HookManager::create_inline` + `InFlightGuard`，兼容 `RuntimeConfig` 新增 `hook_mode = opengl`）
-   - 更新 `include/vespera/core/runtime.hpp`、`core/src/runtime.cpp`、`runtime_dll/src/dll_main.cpp`、`tests/test_runtime.cpp` 支持 `HookMode::OpenGl`。
-2. **M1 底层探针吞吐微基准 (`examples/memory_hook_bench/`)**:
-   - `examples/memory_hook_bench/CMakeLists.txt`、`main.cpp`（支持 `--csv out/bench_m5`，导出 `memory_hook_bench.csv`：AVX2 vs SSE2 vs Scalar IDA 掩码扫描吞吐 GiB/s，涵盖 16 MiB / 64 MiB 缓冲区与短/长特征码；以及 4 级 `PointerChain::resolve()` 与 `MemoryWatcher::poll()` 单次纳秒级分位数）。
-3. **真实 3D 引擎闭环联机适配 (`plugins/godot4_coop/` & `tests/godot4_e2e_bench.ps1`)**:
-   - `plugins/godot4_coop/godot4_coop.lua`（直接使用 Paper 1 `mem-pointer-lab` 恢复的 `Godot_v4.3-stable_win64.exe` 5 级指针链 `0x7E38260 -> [0x3F0, 0x98, 0x58, 0x10, 0x424 / 0x454]`，同步两个未修改 Godot 4.3 进程中的 3D `Player` 坐标）。
-   - `tests/godot4_e2e_bench.ps1`（自动调用 `../mem-pointer-lab/real_engine_test/godot4/Godot_v4.3-stable_win64.exe` + `godot_project` 运行 3 组实测并导出 `out/bench_m5/godot4_e2e_eval.csv` 与 `out/bench_m5/godot4_clean_unload.csv`：
-     1. 无注入 vs 注入 Vespera+Lua 的真实 OpenGL 3.3 帧耗时与回调开销；
-     2. 双开未修改 Godot 4.3 进程实时 3D 坐标同步验证（Host 通过 `--cmd` 连续移动 `player.position.x`，校验 Client 进程内存中 `Node3D::Transform3D` 精准同步至目标坐标）；
-     3. 在持续渲染的真实 Godot 4.3 进程上连续 20 轮“注入 → `wglSwapBuffers` 运行 → Clean Unload → 验证模块消失且 Godot 继续渲染不崩溃”压测）。
-4. **出版级论文画图脚本 (`scripts/plot_paper_figures.py`)**:
-   - 读取 `out/bench_m2`、`out/bench_m3`、`out/bench_m4`、`out/bench_m5` 的全部 CSV，使用 IEEEtran 双栏学术风格（300 DPI PNG + 矢量 PDF）生成 `paper/figures/fig2_memory_simd.pdf` 到 `fig6_godot4_real_engine.pdf`。
+- **Host Environment**: Intel Core i7-13700HX (16C/24T), 16 GiB RAM, NVIDIA RTX 5070 Laptop GPU (Driver `32.0.16.2140`), Windows 11 (Build 26300), MSVC 2022 (`/O2 /std:c++20 /W4 /WX`), CMake 4.3.3.
+- **Tier 1 (100% Artifact-Reproducible)**: 90 Catch2 unit/integration tests (verified via `.github/workflows/ci.yml`), `dummy_game.exe`, `tests/frida_baseline_bench.py`, and stock open-source `Godot_v4.3-stable_win64.exe`.
+- **Tier 2 (Commercial Retail Validation)**: Unmodified retail *Jusant* (UE5 DX12), *Devil May Cry 5* (RE Engine DX12), and *Silver Pines* (Unity 6 IL2CPP), with all raw benchmark CSVs archived under `results/`.
