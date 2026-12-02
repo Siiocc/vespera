@@ -5,6 +5,7 @@
 #include "../common/seh_guard.h"
 #include "vespera/memory/accessor.hpp"
 
+#include <chrono>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -12,6 +13,15 @@
 
 namespace vespera::memory {
 namespace {
+
+// Negative-cache expiry clock. steady_clock is QueryPerformanceCounter on
+// MSVC, so a TTL of N ms expires after N ms rather than at the next
+// ~15.6 ms GetTickCount64 tick (which made TTL 1 and TTL 10 indistinguishable).
+uint64_t monotonic_ms() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
 
 enum class Access { Read, Write };
 
@@ -35,7 +45,7 @@ Result<void> check_user_range(Address addr, std::size_t len) {
 // The caller must have passed check_user_range first.
 Result<void> validate_range(Address addr, std::size_t len, Access access, bool* touches_code,
                             Address* span_begin = nullptr, Address* span_end = nullptr,
-                            Address* bad_begin = nullptr, Address* bad_end = nullptr) {
+                            Address* bad_begin = nullptr, Address* bad_end = nullptr, bool* bad_guard = nullptr) {
     Address cursor = addr;
     const Address end = addr + len;
     while (cursor < end) {
@@ -48,6 +58,9 @@ Result<void> validate_range(Address addr, std::size_t len, Access access, bool* 
             if (bad_begin != nullptr && bad_end != nullptr) {
                 *bad_begin = reinterpret_cast<Address>(mbi.BaseAddress);
                 *bad_end = *bad_begin + mbi.RegionSize;
+            }
+            if (bad_guard != nullptr) {
+                *bad_guard = mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) != 0;
             }
             return make_error(ErrorCode::AccessDenied, access == Access::Read ? "page not readable" : "page not writable");
         }
@@ -67,6 +80,46 @@ Result<void> validate_range(Address addr, std::size_t len, Access access, bool* 
         *span_end = cursor;
     }
     return {};
+}
+
+// Page-granular readability check. QueryWorkingSetEx inspects only the pages
+// asked about, so unlike VirtualQuery its cost does not grow with the run of
+// resident pages after the address. A PAGE_GUARD page is never reported Valid
+// (its PTE is invalid so the access can fault); a Valid page also carries its
+// Win32 protection, which is checked for good measure. Returns true only when
+// every page is resident and readable; false means "unknown, ask VirtualQuery"
+// (untouched, trimmed, guarded, no-access, decommitted, or API failure).
+bool pages_resident_readable(Address addr, std::size_t len, std::size_t page_size) noexcept {
+    PSAPI_WORKING_SET_EX_INFORMATION info[LocalMemoryAccessor::kSentinelMaxPages]{};
+    const Address first = addr & ~(static_cast<Address>(page_size) - 1);
+    const Address last = (addr + len - 1) & ~(static_cast<Address>(page_size) - 1);
+    const std::size_t pages = static_cast<std::size_t>((last - first) / page_size) + 1;
+    if (pages > LocalMemoryAccessor::kSentinelMaxPages) {
+        return false;
+    }
+    for (std::size_t i = 0; i < pages; ++i) {
+        info[i].VirtualAddress = reinterpret_cast<PVOID>(first + i * page_size);
+    }
+    if (::K32QueryWorkingSetEx(::GetCurrentProcess(), info, static_cast<DWORD>(pages * sizeof(info[0]))) == 0) {
+        return false;
+    }
+    for (std::size_t i = 0; i < pages; ++i) {
+        const auto& a = info[i].VirtualAttributes;
+        if (a.Valid == 0) {
+            return false;
+        }
+        const auto prot = static_cast<DWORD>(a.Win32Protection);
+        if (!has_protect(detail::protect_to_mask(prot), MemoryProtect::Read)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::size_t system_page_size() noexcept {
+    SYSTEM_INFO si{};
+    ::GetSystemInfo(&si);
+    return si.dwPageSize;
 }
 
 // A guard page consumed by a stale-cache read is re-armed, so the owner of the
@@ -134,7 +187,7 @@ LocalMemoryAccessor::Lookup LocalMemoryAccessor::cache_lookup(Address addr, std:
         if (span.state == SlotState::Valid) {
             if (addr >= span.begin && last < span.end) valid = true;
         } else if (span.state == SlotState::Invalid && addr < span.end && last >= span.begin) {
-            if (now == 0) now = ::GetTickCount64();
+            if (now == 0) now = monotonic_ms();
             if (now < span.expire_ms) return Lookup::Invalid; // overlaps an unreadable region
         }
     }
@@ -166,10 +219,69 @@ void LocalMemoryAccessor::cache_evict_overlapping(Address addr, std::size_t len)
     }
 }
 
+bool LocalMemoryAccessor::sentinel_overlaps(Address addr, std::size_t len) const noexcept {
+    if (!any_sentinel_.load(std::memory_order_acquire)) {
+        return false; // common case: no guard ever seen, no lock taken
+    }
+    const Address last = addr + len - 1;
+    std::shared_lock lock(cache_mutex_);
+    for (const CachedSpan& span : sentinels_) {
+        if (span.state != SlotState::Empty && addr < span.end && last >= span.begin) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void LocalMemoryAccessor::sentinel_add(Address begin, Address end) const noexcept {
+    if (end <= begin) {
+        return;
+    }
+    std::unique_lock lock(cache_mutex_);
+    for (CachedSpan& span : cache_) { // the region is no longer served from the span cache
+        if (span.state == SlotState::Valid && begin < span.end && end > span.begin) {
+            span = CachedSpan{};
+        }
+    }
+    for (const CachedSpan& span : sentinels_) {
+        if (span.state != SlotState::Empty && span.begin <= begin && end <= span.end) {
+            return; // already covered
+        }
+    }
+    sentinels_[sentinel_next_] = CachedSpan{begin, end, SlotState::Invalid, 0};
+    sentinel_next_ = (sentinel_next_ + 1) % kGuardSentinelSize;
+    any_sentinel_.store(true, std::memory_order_release);
+}
+
+// Read of a region known to carry a guard page: validated per read, never
+// cached, never negative-cached (a refusal costs one page query, so there is
+// no reason to keep refusing once the host has disarmed the page).
+Result<void> LocalMemoryAccessor::read_sentinel(Address addr, std::span<std::byte> out) const {
+    sentinel_reads_.fetch_add(1, std::memory_order_relaxed);
+    static const std::size_t page = system_page_size();
+    if (!pages_resident_readable(addr, out.size(), page)) {
+        if (auto valid = validate_range(addr, out.size(), Access::Read, nullptr); !valid) {
+            return valid;
+        }
+    }
+    unsigned long code = 0;
+    uintptr_t fault_addr = 0;
+    if (vsp_seh_memcpy_ex(out.data(), reinterpret_cast<const void*>(addr), out.size(), &code, &fault_addr) == 0) {
+        if (code == static_cast<unsigned long>(EXCEPTION_GUARD_PAGE)) { // armed between check and copy
+            rearm_guard_page(static_cast<Address>(fault_addr));
+        }
+        return make_error(ErrorCode::AccessDenied, "access violation during read");
+    }
+    return {};
+}
+
 void LocalMemoryAccessor::clear_read_cache() const noexcept {
     std::unique_lock lock(cache_mutex_);
     cache_.fill(CachedSpan{});
     cache_next_ = 0;
+    sentinels_.fill(CachedSpan{});
+    sentinel_next_ = 0;
+    any_sentinel_.store(false, std::memory_order_release);
 }
 
 uint64_t LocalMemoryAccessor::read_cache_hits() const noexcept {
@@ -184,6 +296,10 @@ uint64_t LocalMemoryAccessor::read_cache_misses() const noexcept {
     return cache_misses_.load(std::memory_order_relaxed);
 }
 
+uint64_t LocalMemoryAccessor::read_sentinel_reads() const noexcept {
+    return sentinel_reads_.load(std::memory_order_relaxed);
+}
+
 Result<void> LocalMemoryAccessor::read_bytes(Address addr, std::span<std::byte> out) const {
     if (out.empty()) {
         return {};
@@ -196,6 +312,10 @@ Result<void> LocalMemoryAccessor::read_bytes(Address addr, std::span<std::byte> 
     // one TTL ago (Invalid: refused without a syscall or a dereference).
     // Slow path: validate (refusing guard / no-access / uncommitted pages
     // before touching them) and remember the validated or refused region.
+    const bool sentinels = guard_sentinels_enabled();
+    if (sentinels && sentinel_overlaps(addr, out.size())) {
+        return read_sentinel(addr, out);
+    }
     const Lookup hit = cache_lookup(addr, out.size());
     if (hit == Lookup::Invalid) {
         cache_negative_hits_.fetch_add(1, std::memory_order_relaxed);
@@ -206,12 +326,17 @@ Result<void> LocalMemoryAccessor::read_bytes(Address addr, std::span<std::byte> 
     } else {
         cache_misses_.fetch_add(1, std::memory_order_relaxed);
         Address span_begin = 0, span_end = 0, bad_begin = 0, bad_end = 0;
+        bool bad_guard = false;
         if (auto valid = validate_range(addr, out.size(), Access::Read, nullptr, &span_begin, &span_end, &bad_begin,
-                                        &bad_end);
+                                        &bad_end, &bad_guard);
             !valid) {
+            if (sentinels && bad_guard) { // a guard seen without touching it: watch this region from now on
+                sentinel_add(bad_begin, bad_end);
+                return valid;
+            }
             const uint32_t ttl = negative_cache_ttl_ms();
             if (ttl != 0 && bad_end > bad_begin) {
-                cache_insert(bad_begin, bad_end, SlotState::Invalid, ::GetTickCount64() + ttl);
+                cache_insert(bad_begin, bad_end, SlotState::Invalid, monotonic_ms() + ttl);
             }
             return valid;
         }
@@ -226,6 +351,11 @@ Result<void> LocalMemoryAccessor::read_bytes(Address addr, std::span<std::byte> 
         cache_evict_overlapping(addr, out.size());
         if (code == static_cast<unsigned long>(EXCEPTION_GUARD_PAGE)) {
             rearm_guard_page(static_cast<Address>(fault_addr));
+            if (sentinels) { // consumed once; never again from a stale span
+                static const std::size_t page = system_page_size();
+                const Address fp = static_cast<Address>(fault_addr) & ~(static_cast<Address>(page) - 1);
+                sentinel_add(fp, fp + page);
+            }
         }
         return make_error(ErrorCode::AccessDenied, "access violation during read");
     }

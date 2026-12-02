@@ -83,25 +83,33 @@ class LocalMemoryAccessor final : public IMemoryAccessor {
 public:
     static constexpr std::size_t kReadCacheSize = 16;
     static constexpr uint32_t kDefaultNegativeCacheTtlMs = 100;
+    // Regions in which a PAGE_GUARD was observed (guard sentinels).
+    static constexpr std::size_t kGuardSentinelSize = 8;
+    // Sentinel reads spanning more pages than this validate with VirtualQuery.
+    static constexpr std::size_t kSentinelMaxPages = 8;
 
     LocalMemoryAccessor() = default;
     ~LocalMemoryAccessor() override = default;
     // The cache is never copied; the negative-cache TTL setting is.
     LocalMemoryAccessor(const LocalMemoryAccessor& other) noexcept
-        : IMemoryAccessor(), negative_ttl_ms_(other.negative_cache_ttl_ms()) {}
+        : IMemoryAccessor(), negative_ttl_ms_(other.negative_cache_ttl_ms()),
+          guard_sentinels_(other.guard_sentinels_enabled()) {}
     LocalMemoryAccessor& operator=(const LocalMemoryAccessor& other) noexcept {
         if (this != &other) {
             clear_read_cache();
             set_negative_cache_ttl_ms(other.negative_cache_ttl_ms());
+            set_guard_sentinels(other.guard_sentinels_enabled());
         }
         return *this;
     }
     LocalMemoryAccessor(LocalMemoryAccessor&& other) noexcept
-        : IMemoryAccessor(), negative_ttl_ms_(other.negative_cache_ttl_ms()) {}
+        : IMemoryAccessor(), negative_ttl_ms_(other.negative_cache_ttl_ms()),
+          guard_sentinels_(other.guard_sentinels_enabled()) {}
     LocalMemoryAccessor& operator=(LocalMemoryAccessor&& other) noexcept {
         if (this != &other) {
             clear_read_cache();
             set_negative_cache_ttl_ms(other.negative_cache_ttl_ms());
+            set_guard_sentinels(other.guard_sentinels_enabled());
         }
         return *this;
     }
@@ -112,7 +120,7 @@ public:
     [[nodiscard]] Result<MemoryRegion> get_module_region(std::string_view module_name) const override;
     [[nodiscard]] Result<std::vector<MemoryRegion>> enumerate_regions(const RegionFilter& filter) const override;
 
-    // Forgets every cached readable span; the next read of any address
+    // Forgets every cached readable span and guard sentinel; the next read of any address
     // re-validates with VirtualQuery. Call after freeing / re-protecting
     // memory the accessor has read, to get today's VirtualQuery-exact refusal
     // (including untouched guard pages) instead of the SEH fallback.
@@ -125,6 +133,18 @@ public:
     [[nodiscard]] uint64_t read_cache_hits() const noexcept;
     [[nodiscard]] uint64_t read_cache_negative_hits() const noexcept;
     [[nodiscard]] uint64_t read_cache_misses() const noexcept;
+    //   sentinel_reads = reads of a guard-sentinel region, validated per read
+    //                    by a page-granular QueryWorkingSetEx (or VirtualQuery)
+    [[nodiscard]] uint64_t read_sentinel_reads() const noexcept;
+
+    // Guard sentinels (default on). Once a read observes PAGE_GUARD in a region
+    // (VirtualQuery reports it, or a copy consumes it), that region is never
+    // served from the span cache again: every read first checks the touched
+    // pages with QueryWorkingSetEx, whose cost does not grow with the region
+    // the way VirtualQuery's does, and refuses a guarded page without touching
+    // it. Off = plain region cache (ablation baseline).
+    void set_guard_sentinels(bool enabled) noexcept { guard_sentinels_.store(enabled, std::memory_order_relaxed); }
+    [[nodiscard]] bool guard_sentinels_enabled() const noexcept { return guard_sentinels_.load(std::memory_order_relaxed); }
 
     // 0 disables the negative cache. Takes effect for later reads; existing
     // Invalid slots keep their expiry.
@@ -138,11 +158,14 @@ private:
         Address begin{0};
         Address end{0}; // exclusive
         SlotState state{SlotState::Empty};
-        uint64_t expire_ms{0}; // GetTickCount64 deadline; Invalid slots only
+        uint64_t expire_ms{0}; // steady-clock ms deadline; Invalid slots only
     };
     [[nodiscard]] Lookup cache_lookup(Address addr, std::size_t len) const noexcept;
     void cache_insert(Address begin, Address end, SlotState state, uint64_t expire_ms) const noexcept;
     void cache_evict_overlapping(Address addr, std::size_t len) const noexcept;
+    [[nodiscard]] bool sentinel_overlaps(Address addr, std::size_t len) const noexcept;
+    void sentinel_add(Address begin, Address end) const noexcept;
+    [[nodiscard]] Result<void> read_sentinel(Address addr, std::span<std::byte> out) const;
 
     mutable std::shared_mutex cache_mutex_;
     mutable std::array<CachedSpan, kReadCacheSize> cache_{};
@@ -150,7 +173,12 @@ private:
     mutable std::atomic<uint64_t> cache_hits_{0};
     mutable std::atomic<uint64_t> cache_negative_hits_{0};
     mutable std::atomic<uint64_t> cache_misses_{0};
+    mutable std::atomic<uint64_t> sentinel_reads_{0};
+    mutable std::array<CachedSpan, kGuardSentinelSize> sentinels_{}; // guarded by cache_mutex_
+    mutable std::size_t sentinel_next_{0};
+    mutable std::atomic<bool> any_sentinel_{false};
     std::atomic<uint32_t> negative_ttl_ms_{kDefaultNegativeCacheTtlMs};
+    std::atomic<bool> guard_sentinels_{true};
 };
 
 // Cross-process accessor owning a process HANDLE.

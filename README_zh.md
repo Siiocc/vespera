@@ -64,30 +64,32 @@
 
 ### 安全读取受控实验（`safe_read_stress`，Tier 1）
 
-**`VirtualQuery` 校验到底贵在哪里**（[`results/virtualquery_cost_sweep.csv`](results/virtualquery_cost_sweep.csv)，Fig. 10）。决定开销的是被查询地址**之后**连续驻留、属性相同的页面长度（内核要沿页表走完它才能报告 `RegionSize`），而不是 VAD 数量：
+**`VirtualQuery` 校验到底贵在哪里**（[`results/virtualquery_cost_sweep.csv`](results/virtualquery_cost_sweep.csv)，Fig. 10）。决定开销的是被查询地址**之后**连续驻留、属性相同的页面长度（内核要沿页表走完它才能报告 `RegionSize`），而不是 VAD 数量。按页查询的 `QueryWorkingSetEx` 不往后走，所以开销恒定：
 
-| 变量 | 每次读都 `VirtualQuery`（p50） | 区域缓存（p50） |
-|---|---:|---:|
-| 302 → 65,586 个 VAD（4 KiB 区域） | 262.5 → 287.5 ns（基本不变） | 31–38 ns |
-| + 4 个线程反复 `VirtualAlloc`/`VirtualFree` | 约 460 ns | 38–50 ns |
-| 驻留长度 4 KiB → 1 MiB → 16 MiB → 64 MiB | 219 ns → 2.54 µs → 41.7 µs → **597 µs** | 31–38 ns |
-| 64 个区域轮流挤 16 个槽位（容量溢出） | 258 ns | 313 ns（缺失率 1.0，约慢 20%） |
+| 变量 | 每次读都 `VirtualQuery`（p50） | 每次读按页查询（p50） | 区域缓存（p50） |
+|---|---:|---:|---:|
+| 302 → 65,586 个 VAD（4 KiB 区域） | 250 → 281 ns（基本不变） | | 31 ns |
+| + 4 个线程反复 `VirtualAlloc`/`VirtualFree` | 0.4–0.6 µs | | 38–50 ns |
+| 驻留长度 4 KiB → 1 MiB → 16 MiB → 64 MiB | 356 ns → 2.2 µs → 57 µs → **682 µs** | **300–306 ns（不变）** | 31–38 ns |
+| 64 个区域轮流挤 16 个槽位（容量溢出） | 253 ns | | 308 ns（缺失率 1.0，慢 17–22%） |
 
-**并发 `PAGE_GUARD` 竞争**（[`results/guard_race_stress.csv`](results/guard_race_stress.csv)，Fig. 11）。宿主线程给页面加 guard 后自己去碰，预期恰好触发一次；再撤掉 guard 后去碰，预期不触发。4 个读线程同时读同一页。共 6,100,000 个宿主周期，0 崩溃、0 错值：
+**并发 `PAGE_GUARD` 竞争**（[`results/guard_race_stress.csv`](results/guard_race_stress.csv)、[`results/guard_period_sweep.csv`](results/guard_period_sweep.csv)，Fig. 12）。宿主线程给页面加 guard 后自己去碰，预期恰好触发一次；再撤掉 guard 后去碰，预期不触发。4 个读线程同时读同一页。271 轮共 8,160,500 个宿主周期，0 崩溃、0 错值。对抗场景（背靠背切换，约 26 µs 一个周期）：
 
 | 读取策略（4 读线程） | 漏掉的绊线（不限速） | 漏掉（300 FPS 突发） | 可用率（300 FPS） |
 |---|---:|---:|---:|
-| 只用 SEH，不重新布防 | 100.0% | 1.54% | 96.9% |
-| 每次读都 `VirtualQuery` + 重新布防 | 0.96% | 0.043% | 49.0% |
-| 区域缓存，TTL 0 | 46.5% | 0.81% | 73.9% |
-| 区域缓存，TTL 1 / 10 ms | 0.15% / 0.14% | 0.077% / 0.079% | 6.8% / 7.2% |
-| **区域缓存，TTL 100 ms（默认）** | **0.018%** | **0.013%** | **1.2%** |
+| 只用 SEH，不重新布防 | 99.96% | 1.57% | 96.9% |
+| 每次读都 `VirtualQuery` + 重新布防 | 1.18% | 0.048% | 48.3% |
+| 区域缓存，TTL 0 | 49.7% | 0.91% | 75.7% |
+| 区域缓存，TTL 1 / 10 / 100 ms | 2.11% / 0.25% / 0.021% | 0.31% / 0.12% / 0.016% | 31.4% / 10.9% / 1.1% |
+| **Guard 哨兵 + TTL 100 ms（默认）** | **1.19%** | **0.059%** | **67.7%** |
 
-重新布防是必要的但不够：读线程消耗掉的 guard 里仍有 20–80% 会被并发探测的宿主漏掉，所以“保住宿主 guard”只能是**有界**性质，不是保证。真正起作用的是负缓存 TTL，代价是在这种约 25 µs 一次的对抗性切换下可用率很低。TTL 1 ms 和 10 ms 表现一样，因为过期判断用的是 `GetTickCount64`（约 15.6 ms 一跳）。
+重新布防是必要的但不够：读线程消耗掉的 guard 里仍有 23–77% 会被并发探测的宿主漏掉，所以“保住宿主 guard”只能是**有界**性质。一个不含拟合参数的干扰模型（[`scripts/fit_guard_model.py`](scripts/fit_guard_model.py) → [`results/guard_model_fit.csv`](results/guard_model_fit.csv)）只用 TTL 0 的测量就能预测可用率 `A = A0 / (1 + qT/P)` 和漏掉的绊线 `M = (m q / A0) · A`。由此可知，负缓存不管 TTL 取多少，都只能沿一条固定直线移动：300 FPS 下各 TTL 的 `M/A` 都在 0.010–0.014。**Guard 哨兵**能跳出这条线，`M/A` 降到 0.0009，和每次读都 `VirtualQuery` 一样。做法是：凡是见过 guard 的区域都移出缓存，之后每次读都先用 `QueryWorkingSetEx` 按页检查，绝不碰带 guard 的页。在切换周期扫描（P = 0.1–200 ms）中，哨兵始终保持 ≥ 95% 可用率，151,500 个周期只漏 20 次（大约每个区域一次）；而普通 TTL-100 缓存漏 252 次，还会拒绝最多 90% 的读取。
 
 ```powershell
 out\build\msvc-x64-release\bin\Release\safe_read_stress.exe --mode vq --csv results
 out\build\msvc-x64-release\bin\Release\safe_read_stress.exe --mode guard --csv results
+out\build\msvc-x64-release\bin\Release\safe_read_stress.exe --mode period --csv results
+python scripts\fit_guard_model.py
 ```
 
 ### 外部竞品同条件对比：Vespera vs. Frida 16.7.19
@@ -125,7 +127,7 @@ out\build\msvc-x64-release\bin\Release\safe_read_stress.exe --mode guard --csv r
 ```powershell
 cmake --preset msvc-x64-release
 cmake --build --preset msvc-x64-release
-ctest --preset msvc-x64-release --output-on-failure   # 91 个 Catch2 测试
+ctest --preset msvc-x64-release --output-on-failure   # 92 个 Catch2 测试
 ```
 
 依赖（SafetyHook、Zydis、ENet、Lua、sol2、spdlog、Catch2）由 CMake 自动拉取。可选的 Steamworks P2P 后端需要在配置前设置 `$env:STEAMWORKS_SDK_DIR`。

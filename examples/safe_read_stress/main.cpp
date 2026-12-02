@@ -1,6 +1,7 @@
 // safe_read_stress - two controlled, game-free experiments on the safe-read path.
 //
 //   safe_read_stress --mode guard --csv <dir> [--quick]   -> guard_race_stress.csv
+//   safe_read_stress --mode period --csv <dir> [--quick]  -> guard_period_sweep.csv
 //   safe_read_stress --mode vq    --csv <dir> [--quick]   -> virtualquery_cost_sweep.csv
 //
 // guard: a host thread repeatedly arms a PAGE_GUARD tripwire on a page and
@@ -38,6 +39,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 
 #include "seh_probe.h"
 #include "vespera/memory/accessor.hpp"
@@ -128,7 +130,7 @@ void rearm_guard(const void* addr) {
 
 // ----------------------------------------------------------- guard experiment
 
-enum class Reader { None, SehOnly, VqPerRead, Vespera, VesperaTtl0, VesperaTtl1, VesperaTtl10 };
+enum class Reader { None, SehOnly, VqPerRead, Vespera, VesperaTtl0, VesperaTtl1, VesperaTtl10, Sentinel };
 
 const char* reader_name(Reader r) {
     switch (r) {
@@ -139,6 +141,7 @@ const char* reader_name(Reader r) {
     case Reader::VesperaTtl0: return "vespera_cache_ttl0";
     case Reader::VesperaTtl1: return "vespera_cache_ttl1";
     case Reader::VesperaTtl10: return "vespera_cache_ttl10";
+    case Reader::Sentinel: return "vespera_sentinel";
     }
     return "?";
 }
@@ -210,7 +213,8 @@ void reader_loop(Reader kind, Pacing pacing, const memory::LocalMemoryAccessor* 
         case Reader::Vespera:
         case Reader::VesperaTtl0:
         case Reader::VesperaTtl1:
-        case Reader::VesperaTtl10: {
+        case Reader::VesperaTtl10:
+        case Reader::Sentinel: {
             auto r = acc->read<uint32_t>(reinterpret_cast<memory::Address>(target));
             if (r) {
                 ok = true;
@@ -234,7 +238,8 @@ void reader_loop(Reader kind, Pacing pacing, const memory::LocalMemoryAccessor* 
     *out = s;
 }
 
-GuardRow run_guard_trial(Reader kind, Pacing pacing, int readers, int trial, int cycles, int64_t max_hold_ticks) {
+GuardRow run_guard_trial(Reader kind, Pacing pacing, int readers, int trial, int cycles, int64_t max_hold_ticks,
+                         int64_t period_ticks = 0) {
     GuardRow row;
     row.reader = kind;
     row.pacing = pacing;
@@ -251,8 +256,10 @@ GuardRow run_guard_trial(Reader kind, Pacing pacing, int readers, int trial, int
     for (uint32_t i = 0; i < 1024; ++i) words[i] = kPattern + i;
 
     auto acc = std::make_unique<memory::LocalMemoryAccessor>();
-    // Negative-cache TTL knob. Expiry uses GetTickCount64 (~15.6 ms ticks), so
-    // TTL 1 / 10 ms expire at the next tick boundary or two.
+    // Negative-cache TTL knob (millisecond resolution, QPC-based expiry). The
+    // vespera_cache_* readers are the plain region cache (guard sentinels off,
+    // the ablation baseline); vespera_sentinel is the shipped default.
+    acc->set_guard_sentinels(kind == Reader::Sentinel);
     if (kind == Reader::VesperaTtl0) acc->set_negative_cache_ttl_ms(0);
     if (kind == Reader::VesperaTtl1) acc->set_negative_cache_ttl_ms(1);
     if (kind == Reader::VesperaTtl10) acc->set_negative_cache_ttl_ms(10);
@@ -270,7 +277,14 @@ GuardRow run_guard_trial(Reader kind, Pacing pacing, int readers, int trial, int
                  (pacing == Pacing::Frame300 ? 0xF00Dull : 0ull)};
     const auto* probe = reinterpret_cast<const volatile unsigned char*>(page + kReadOffset);
     const int64_t t0 = qpc_now();
+    int64_t next_cycle = t0;
     for (int c = 0; c < cycles; ++c) {
+        if (period_ticks > 0) { // host toggles once per period and leaves the page untouched in between
+            next_cycle += period_ticks;
+            const int64_t ms_ticks = static_cast<int64_t>(qpc_freq() / 1000.0);
+            while (next_cycle - qpc_now() > 2 * ms_ticks) ::Sleep(1);
+            while (qpc_now() < next_cycle) YieldProcessor();
+        }
         DWORD old = 0;
         ::VirtualProtect(page, 4096, PAGE_READWRITE | PAGE_GUARD, &old); // arm
         spin_for_ticks(static_cast<int64_t>(rng.next() % static_cast<uint64_t>(max_hold_ticks + 1)));
@@ -309,8 +323,9 @@ GuardRow run_guard_trial(Reader kind, Pacing pacing, int readers, int trial, int
 int run_guard(const fs::path& dir, bool quick) {
     const int trials = quick ? 2 : 5;
     const int64_t max_hold = static_cast<int64_t>(qpc_freq() * 20e-6); // up to 20 us per phase
-    const Reader kinds[] = {Reader::None,        Reader::SehOnly,     Reader::VqPerRead,   Reader::VesperaTtl0,
-                            Reader::VesperaTtl1, Reader::VesperaTtl10, Reader::Vespera};
+    const Reader kinds[] = {Reader::None,         Reader::SehOnly, Reader::VqPerRead,
+                            Reader::VesperaTtl0,  Reader::VesperaTtl1, Reader::VesperaTtl10,
+                            Reader::Vespera,      Reader::Sentinel};
     const int reader_counts[] = {1, 4};
 
     std::vector<GuardRow> rows;
@@ -360,6 +375,66 @@ int run_guard(const fs::path& dir, bool quick) {
                       static_cast<unsigned long long>(r.rs.guard_faults),
                       static_cast<unsigned long long>(r.rs.refusals),
                       static_cast<unsigned long long>(r.rs.wrong_values), ok_ratio, miss_per_fault, r.elapsed_s);
+        csv << line;
+    }
+    std::printf("wrote %s (%zu rows)\n", path.string().c_str(), rows.size());
+    return 0;
+}
+
+// period: the same host cycle, but issued once per period P instead of
+// back to back. Real hosts toggle guard pages rarely (stack guards move only
+// when a stack grows; write watches change per GC or per checkpoint), so this
+// sweeps P from 0.1 ms to 200 ms with 4 frame-paced readers and measures how
+// read availability and missed tripwires depend on the ratio TTL / P.
+int run_period(const fs::path& dir, bool quick) {
+    const int trials = quick ? 1 : 3;
+    const double duration_s = quick ? 0.5 : 4.0;
+    const int min_cycles = quick ? 5 : 20;
+    const int64_t max_hold = static_cast<int64_t>(qpc_freq() * 20e-6);
+    const double periods_ms[] = {0.1, 0.5, 2.0, 10.0, 50.0, 200.0};
+    const Reader kinds[] = {Reader::SehOnly,     Reader::VqPerRead,    Reader::VesperaTtl0, Reader::VesperaTtl1,
+                            Reader::VesperaTtl10, Reader::Vespera,     Reader::Sentinel};
+    struct PeriodRow {
+        double period_ms;
+        GuardRow g;
+    };
+    std::vector<PeriodRow> rows;
+    for (double pm : periods_ms) {
+        const int cycles = std::max(min_cycles, static_cast<int>(duration_s * 1000.0 / pm));
+        const auto period_ticks = static_cast<int64_t>(qpc_freq() * pm / 1000.0);
+        for (Reader k : kinds) {
+            for (int t = 1; t <= trials; ++t) {
+                GuardRow r = run_guard_trial(k, Pacing::Frame300, 4, t, cycles, max_hold, period_ticks);
+                std::printf("period %7.1fms %-21s trial=%d cycles=%6d missed=%6llu spurious=%llu reads=%8llu ok=%.4f "
+                            "wrong=%llu %.2fs\n",
+                            pm, reader_name(k), t, cycles, static_cast<unsigned long long>(r.missed),
+                            static_cast<unsigned long long>(r.spurious), static_cast<unsigned long long>(r.rs.reads),
+                            r.rs.reads ? static_cast<double>(r.rs.ok) / static_cast<double>(r.rs.reads) : 0.0,
+                            static_cast<unsigned long long>(r.rs.wrong_values), r.elapsed_s);
+                rows.push_back({pm, r});
+            }
+        }
+    }
+    const fs::path path = dir / "guard_period_sweep.csv";
+    std::ofstream csv(path, std::ios::trunc);
+    if (!csv) {
+        std::fprintf(stderr, "cannot write %s\n", path.string().c_str());
+        return 1;
+    }
+    csv << "period_ms,reader,readers,trial,cycles,armed_hits,tripwire_missed,spurious_faults,other_faults,reader_reads,"
+           "reader_ok,reader_guard_faults,reader_refusals,reader_wrong_values,reader_ok_ratio,elapsed_s\n";
+    for (const auto& pr : rows) {
+        const GuardRow& r = pr.g;
+        char line[512];
+        std::snprintf(line, sizeof(line), "%.1f,%s,%d,%d,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.6f,%.4f\n",
+                      pr.period_ms, reader_name(r.reader), r.readers, r.trial, r.cycles,
+                      static_cast<unsigned long long>(r.armed_hits), static_cast<unsigned long long>(r.missed),
+                      static_cast<unsigned long long>(r.spurious), static_cast<unsigned long long>(r.other_faults),
+                      static_cast<unsigned long long>(r.rs.reads), static_cast<unsigned long long>(r.rs.ok),
+                      static_cast<unsigned long long>(r.rs.guard_faults),
+                      static_cast<unsigned long long>(r.rs.refusals),
+                      static_cast<unsigned long long>(r.rs.wrong_values),
+                      r.rs.reads ? static_cast<double>(r.rs.ok) / static_cast<double>(r.rs.reads) : 0.0, r.elapsed_s);
         csv << line;
     }
     std::printf("wrote %s (%zu rows)\n", path.string().c_str(), rows.size());
@@ -417,12 +492,28 @@ struct VqRow {
     double churn_ops_per_s{0};
 };
 
-VqRow measure_cell(const std::vector<const unsigned int*>& targets, int churn, bool cached, int samples) {
+enum class VqPath { VirtualQueryPerRead, RegionCache, PageQueryPerRead };
+
+// Page-granular check used by the guard sentinels: QueryWorkingSetEx on the
+// touched page, VirtualQuery only when the page is not reported resident.
+bool page_query_readable(const void* p) {
+    PSAPI_WORKING_SET_EX_INFORMATION w{};
+    w.VirtualAddress = const_cast<void*>(p);
+    if (::K32QueryWorkingSetEx(::GetCurrentProcess(), &w, sizeof(w)) != 0 && w.VirtualAttributes.Valid != 0) {
+        const DWORD prot = static_cast<DWORD>(w.VirtualAttributes.Win32Protection);
+        if ((prot & (PAGE_GUARD | PAGE_NOACCESS)) == 0 && (prot & 0xEEu) != 0) return true;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    return ::VirtualQuery(p, &mbi, sizeof(mbi)) != 0 && mbi_readable(mbi);
+}
+
+VqRow measure_cell(const std::vector<const unsigned int*>& targets, int churn, VqPath path, int samples) {
+    const bool cached = path == VqPath::RegionCache;
     VqRow row;
     row.churn_threads = churn;
     row.working_set = static_cast<int>(targets.size());
     row.samples = samples;
-    row.path = cached ? "vespera_cache" : "vq_per_read";
+    row.path = cached ? "vespera_cache" : (path == VqPath::PageQueryPerRead ? "page_query_per_read" : "vq_per_read");
 
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> churn_ops{0};
@@ -444,6 +535,12 @@ VqRow measure_cell(const std::vector<const unsigned int*>& targets, int churn, b
             if (cached) {
                 auto r = acc.read<uint32_t>(reinterpret_cast<memory::Address>(p));
                 if (r) acc_sum += r.value();
+            } else if (path == VqPath::PageQueryPerRead) {
+                if (page_query_readable(p)) {
+                    unsigned int v = 0;
+                    unsigned long code = 0;
+                    if (srs_seh_read_u32(p, &v, &code) != 0) acc_sum += v;
+                }
             } else {
                 MEMORY_BASIC_INFORMATION mbi{};
                 if (::VirtualQuery(p, &mbi, sizeof(mbi)) != 0 && mbi_readable(mbi)) {
@@ -511,8 +608,8 @@ int run_vq(const fs::path& dir, bool quick) {
                         const std::size_t idx = std::min(i * count / ws + count / (2 * ws), count - 1);
                         targets.push_back(reinterpret_cast<const unsigned int*>(regions[idx] + 128));
                     }
-                    for (bool cached : {false, true}) {
-                        VqRow r = measure_cell(targets, churn, cached, samples);
+                    for (VqPath vp : {VqPath::VirtualQueryPerRead, VqPath::RegionCache}) {
+                        VqRow r = measure_cell(targets, churn, vp, samples);
                         r.factor = "vad_count";
                         r.target_vads = n;
                         r.measured_vads = measured;
@@ -548,8 +645,8 @@ int run_vq(const fs::path& dir, bool quick) {
             const std::size_t measured = count_vads();
             // Cost per VirtualQuery grows with L; keep each cell around a few seconds.
             const int samples = quick ? 500 : (kib >= 16384 ? 1000 : (kib >= 1024 ? 5000 : 20000));
-            for (bool cached : {false, true}) {
-                VqRow r = measure_cell(targets, 0, cached, samples);
+            for (VqPath vp : {VqPath::VirtualQueryPerRead, VqPath::RegionCache, VqPath::PageQueryPerRead}) {
+                VqRow r = measure_cell(targets, 0, vp, samples);
                 r.factor = "run_length";
                 r.target_vads = 16;
                 r.measured_vads = measured;
@@ -596,14 +693,15 @@ int main(int argc, char** argv) {
         } else if (a == "--quick") {
             quick = true;
         } else {
-            std::fprintf(stderr, "usage: safe_read_stress --mode guard|vq --csv <dir> [--quick]\n");
+            std::fprintf(stderr, "usage: safe_read_stress --mode guard|period|vq --csv <dir> [--quick]\n");
             return 1;
         }
     }
     std::error_code ec;
     fs::create_directories(dir, ec);
     if (mode == "guard") return run_guard(dir, quick);
+    if (mode == "period") return run_period(dir, quick);
     if (mode == "vq") return run_vq(dir, quick);
-    std::fprintf(stderr, "usage: safe_read_stress --mode guard|vq --csv <dir> [--quick]\n");
+    std::fprintf(stderr, "usage: safe_read_stress --mode guard|period|vq --csv <dir> [--quick]\n");
     return 1;
 }

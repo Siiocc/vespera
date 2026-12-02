@@ -1638,3 +1638,74 @@ TEST_CASE("LocalMemoryAccessor shared by readers survives concurrent PAGE_GUARD 
         REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE, &old));
     }
 }
+
+TEST_CASE("Guard sentinel: a region that showed PAGE_GUARD is never consumed again and stays readable when disarmed",
+          "[memory][accessor][cache][sentinel]") {
+    const std::size_t pg = page_size();
+    VirtualBlock block(pg, PAGE_READWRITE);
+    *reinterpret_cast<int*>(block.base) = 77;
+    const auto guarded = [&] {
+        MEMORY_BASIC_INFORMATION mbi{};
+        REQUIRE(::VirtualQuery(block.base, &mbi, sizeof(mbi)) != 0);
+        return (mbi.Protect & PAGE_GUARD) != 0;
+    };
+    DWORD old = 0;
+
+    SECTION("sentinels on (default)") {
+        LocalMemoryAccessor acc;
+        REQUIRE(acc.guard_sentinels_enabled());
+        REQUIRE(acc.read<int>(block.addr()).value() == 77); // cached as Valid
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE | PAGE_GUARD, &old));
+        REQUIRE(acc.read<int>(block.addr()).code() == ErrorCode::AccessDenied); // stale hit consumes once, re-armed
+        REQUIRE(guarded());
+        for (int cycle = 0; cycle < 5; ++cycle) {
+            // While armed: refused per read without touching the page.
+            for (int i = 0; i < 3; ++i) REQUIRE(acc.read<int>(block.addr()).code() == ErrorCode::AccessDenied);
+            REQUIRE(guarded());
+            // Disarmed: readable at once (no negative-cache TTL for sentinel regions).
+            REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE, &old));
+            REQUIRE(acc.read<int>(block.addr()).value() == 77);
+            REQUIRE(acc.read<int>(block.addr()).value() == 77); // resident now: page query alone
+            // Re-armed by the host: the next read must not consume it.
+            REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE | PAGE_GUARD, &old));
+            REQUIRE(acc.read<int>(block.addr()).code() == ErrorCode::AccessDenied);
+            REQUIRE(guarded());
+        }
+        CHECK(acc.read_sentinel_reads() >= 5 * 6);
+        CHECK(acc.read_cache_negative_hits() == 0);
+        acc.clear_read_cache(); // forgets sentinels too
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE, &old));
+        const uint64_t s = acc.read_sentinel_reads();
+        REQUIRE(acc.read<int>(block.addr()).value() == 77);
+        CHECK(acc.read_sentinel_reads() == s);
+    }
+    SECTION("a guard seen by VirtualQuery creates a sentinel without any consumption") {
+        LocalMemoryAccessor acc;
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE | PAGE_GUARD, &old));
+        REQUIRE(acc.read<int>(block.addr()).code() == ErrorCode::AccessDenied); // miss -> VirtualQuery -> sentinel
+        REQUIRE(guarded());
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE, &old));
+        REQUIRE(acc.read<int>(block.addr()).value() == 77);
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE | PAGE_GUARD, &old));
+        REQUIRE(acc.read<int>(block.addr()).code() == ErrorCode::AccessDenied);
+        REQUIRE(guarded()); // never consumed
+    }
+    SECTION("sentinels off: the plain region cache consumes the guard on every stale hit (ablation)") {
+        LocalMemoryAccessor acc;
+        acc.set_guard_sentinels(false);
+        acc.set_negative_cache_ttl_ms(0);
+        int consumed = 0;
+        for (int cycle = 0; cycle < 5; ++cycle) {
+            REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE, &old));
+            REQUIRE(acc.read<int>(block.addr()).value() == 77); // Valid span cached
+            REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE | PAGE_GUARD, &old));
+            auto r = acc.read<int>(block.addr());
+            REQUIRE(r.code() == ErrorCode::AccessDenied);
+            if (r.error().message.rfind("access violation", 0) == 0) ++consumed;
+        }
+        CHECK(consumed == 5);
+        CHECK(acc.read_sentinel_reads() == 0);
+        REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE, &old));
+    }
+    REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE, &old));
+}

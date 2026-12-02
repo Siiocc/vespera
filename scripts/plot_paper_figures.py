@@ -607,8 +607,11 @@ def fig10(root: Path, out: Path):
 
     run = df[df.factor == "run_length"]
     for path, col, mk, lab in (("vq_per_read", C["red"], "o", "VirtualQuery per read"),
+                               ("page_query_per_read", C["green"], "^", "Page query per read (sentinel)"),
                                ("vespera_cache", C["blue"], "s", "Region cache (W=16)")):
         sub = run[run.path == path].sort_values("region_kib")
+        if sub.empty:
+            continue
         mib = sub.region_kib / 1024.0
         ax2.plot(mib, sub.p50_ns, marker=mk, ms=3, lw=1.0, color=col, label=f"{lab} p50")
         ax2.fill_between(mib, sub.p50_ns, sub.p99_ns, color=col, alpha=0.15, lw=0)
@@ -636,7 +639,8 @@ def fig11(root: Path, out: Path):
                 ("vespera_cache_ttl0", "Region cache, TTL 0", C["red"], "o"),
                 ("vespera_cache_ttl1", "Region cache, TTL 1 ms", C["orange"], "o"),
                 ("vespera_cache_ttl10", "Region cache, TTL 10 ms", C["green"], "o"),
-                ("vespera_cache_ttl100", "Region cache, TTL 100 ms (default)", C["blue"], "s")]
+                ("vespera_cache_ttl100", "Region cache, TTL 100 ms", C["blue"], "s"),
+                ("vespera_sentinel", "Guard sentinels + TTL 100 ms (default)", "#111111", "*")]
     fig, axes = plt.subplots(1, 2, figsize=(COL2, 2.7), sharey=True)
     for ax, (pc, title) in zip(axes, (("hammer", "(a) Unpaced readers"), ("frame300", "(b) 300 FPS frame bursts"))):
         for rd, lab, col, mk in variants:
@@ -660,6 +664,48 @@ def fig11(root: Path, out: Path):
     return save(fig, out, "fig11_guard_race")
 
 
+def fig12(root: Path, out: Path):
+    from fit_guard_model import guard_model
+    sweep = read(root, "results/guard_period_sweep.csv")
+    model = guard_model(root)
+    model = model[model.experiment == "period_sweep"]
+    variants = [("vq_per_read_rearm", "VirtualQuery per read", C["purple"], "D", None),
+                ("vespera_cache_ttl0", "Cache, TTL 0", C["red"], "o", None),
+                ("vespera_cache_ttl1", "Cache, TTL 1 ms", C["orange"], "o", 1.0),
+                ("vespera_cache_ttl10", "Cache, TTL 10 ms", C["green"], "o", 10.0),
+                ("vespera_cache_ttl100", "Cache, TTL 100 ms", C["blue"], "s", 100.0),
+                ("vespera_sentinel", "Guard sentinels (default)", "#111111", "*", None)]
+    agg = sweep.groupby(["reader", "period_ms"]).agg(ok=("reader_ok", "sum"), reads=("reader_reads", "sum"),
+                                                     miss=("tripwire_missed", "sum"), cyc=("cycles", "sum")).reset_index()
+    agg["avail"] = agg.ok / agg.reads * 100
+    agg["miss_pct"] = agg.miss / agg.cyc * 100
+    fig, axes = plt.subplots(1, 2, figsize=(COL2, 2.5))
+    for rd, lab, col, mk, ttl in variants:
+        a = agg[agg.reader == rd].sort_values("period_ms")
+        if a.empty:
+            continue
+        axes[0].plot(a.period_ms, a.avail, mk, ms=4, color=col, label=lab)
+        axes[1].plot(a.period_ms, a.miss_pct.clip(lower=1e-3), mk, ms=4, color=col)
+        if ttl is not None:
+            mm = model[model.ttl_ms == ttl].sort_values("period_ms")
+            axes[0].plot(mm.period_ms, mm.pred_avail * 100, "-", lw=0.9, color=col, alpha=0.8)
+            axes[1].plot(mm.period_ms, (mm.pred_miss * 100).clip(lower=1e-3), "-", lw=0.9, color=col, alpha=0.8)
+    for ax in axes:
+        ax.set_xscale("log")
+        ax.set_xlabel("Host guard toggle period P (ms)")
+    axes[0].set_ylim(-3, 103)
+    axes[0].set_ylabel("Reader availability (%)")
+    axes[0].set_title("(a) Availability recovers once P exceeds q T")
+    axes[1].set_yscale("log")
+    axes[1].set_ylabel("Host tripwire cycles missed (%)")
+    axes[1].set_title("(b) Misses per cycle: model vs. measured")
+    axes[0].legend(loc="lower right", fontsize=5.4)
+    axes[1].set_ylim(5e-4, 60)
+    axes[1].text(0.02, 0.97, "markers = measured (4 readers, 300 FPS, 3 runs; lines = TTL model)",
+                 transform=axes[1].transAxes, va="top", fontsize=5.4, color="#333333")
+    return save(fig, out, "fig12_guard_period")
+
+
 def main() -> int:
     here = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -672,7 +718,7 @@ def main() -> int:
     setup_style()
     print(f"plot_paper_figures: reading {args.root} -> {out}")
     figs = {"fig2": fig2, "fig3": fig3, "fig4": fig4, "fig5": fig5, "fig6": fig6, "fig7": fig7, "fig8": fig8, "fig9": fig9,
-            "fig10": fig10, "fig11": fig11}
+            "fig10": fig10, "fig11": fig11, "fig12": fig12}
     targets = [figs[args.only]] if args.only else list(figs.values())
     written = []
     try:

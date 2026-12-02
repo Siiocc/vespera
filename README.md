@@ -64,30 +64,32 @@ Beyond native C++ injection, Vespera's layer boundaries were validated on a comm
 
 ### Controlled Safe-Read Experiments (`safe_read_stress`, Tier 1)
 
-**What makes `VirtualQuery` validation expensive** ([`results/virtualquery_cost_sweep.csv`](results/virtualquery_cost_sweep.csv), Fig. 10). The cost is set by the resident run of identically-protected pages *after* the queried address (the kernel walks it to report `RegionSize`), not by the number of VADs:
+**What makes `VirtualQuery` validation expensive** ([`results/virtualquery_cost_sweep.csv`](results/virtualquery_cost_sweep.csv), Fig. 10). The cost is set by the resident run of identically-protected pages *after* the queried address (the kernel walks it to report `RegionSize`), not by the number of VADs. A page-granular `QueryWorkingSetEx` check does not walk, so its cost is constant:
 
-| Factor varied | `VirtualQuery` per read (p50) | Region cache (p50) |
-|---|---:|---:|
-| 302 → 65,586 VADs (4 KiB regions) | 262.5 → 287.5 ns (flat) | 31–38 ns |
-| + 4 threads churning `VirtualAlloc`/`VirtualFree` | ~460 ns | 38–50 ns |
-| Resident run 4 KiB → 1 MiB → 16 MiB → 64 MiB | 219 ns → 2.54 µs → 41.7 µs → **597 µs** | 31–38 ns |
-| 64 spans cycling through 16 slots (capacity overflow) | 258 ns | 313 ns (miss ratio 1.0, ~20% slower) |
+| Factor varied | `VirtualQuery` per read (p50) | Page query per read (p50) | Region cache (p50) |
+|---|---:|---:|---:|
+| 302 → 65,586 VADs (4 KiB regions) | 250 → 281 ns (flat) | | 31 ns |
+| + 4 threads churning `VirtualAlloc`/`VirtualFree` | 0.4–0.6 µs | | 38–50 ns |
+| Resident run 4 KiB → 1 MiB → 16 MiB → 64 MiB | 356 ns → 2.2 µs → 57 µs → **682 µs** | **300–306 ns (flat)** | 31–38 ns |
+| 64 spans cycling through 16 slots (capacity overflow) | 253 ns | | 308 ns (miss ratio 1.0, 17–22% slower) |
 
-**Concurrent `PAGE_GUARD` race** ([`results/guard_race_stress.csv`](results/guard_race_stress.csv), Fig. 11). A host thread arms a guard page and touches it, expecting one fault; then disarms it and touches it, expecting none. Four readers read the same page concurrently. 6,100,000 host cycles, 0 crashes, 0 wrong values:
+**Concurrent `PAGE_GUARD` race** ([`results/guard_race_stress.csv`](results/guard_race_stress.csv), [`results/guard_period_sweep.csv`](results/guard_period_sweep.csv), Fig. 12). A host thread arms a guard page and touches it, expecting one fault; then disarms it and touches it, expecting none. Four readers read the same page concurrently. 8,160,500 host cycles over 271 runs, 0 crashes, 0 wrong values. Adversarial (back-to-back, ~26 µs per host cycle):
 
 | Read strategy (4 readers) | Missed tripwires, unpaced | Missed, 300 FPS bursts | Availability, 300 FPS |
 |---|---:|---:|---:|
-| SEH only, no re-arm | 100.0% | 1.54% | 96.9% |
-| `VirtualQuery` per read + re-arm | 0.96% | 0.043% | 49.0% |
-| Region cache, TTL 0 | 46.5% | 0.81% | 73.9% |
-| Region cache, TTL 1 / 10 ms | 0.15% / 0.14% | 0.077% / 0.079% | 6.8% / 7.2% |
-| **Region cache, TTL 100 ms (default)** | **0.018%** | **0.013%** | **1.2%** |
+| SEH only, no re-arm | 99.96% | 1.57% | 96.9% |
+| `VirtualQuery` per read + re-arm | 1.18% | 0.048% | 48.3% |
+| Region cache, TTL 0 | 49.7% | 0.91% | 75.7% |
+| Region cache, TTL 1 / 10 / 100 ms | 2.11% / 0.25% / 0.021% | 0.31% / 0.12% / 0.016% | 31.4% / 10.9% / 1.1% |
+| **Guard sentinels + TTL 100 ms (default)** | **1.19%** | **0.059%** | **67.7%** |
 
-Re-arming is necessary but not sufficient: 20–80% of the guards a reader consumes are still missed by a concurrently probing host, so guard preservation is a *bounded* property, not a guarantee. The negative-cache TTL is the lever, at an availability cost under this adversarial ~25 µs toggling. TTL 1 ms and 10 ms behave identically because expiry uses `GetTickCount64` (~15.6 ms ticks).
+Re-arming is necessary but not sufficient: 23–77% of the guards a reader consumes are still missed by a concurrently probing host, so guard preservation is a *bounded* property. A zero-parameter interference model ([`scripts/fit_guard_model.py`](scripts/fit_guard_model.py) → [`results/guard_model_fit.csv`](results/guard_model_fit.csv)) predicts availability `A = A0 / (1 + qT/P)` and lost tripwires `M = (m q / A0) · A` from the TTL-0 runs alone. A negative cache of any TTL therefore only slides along a fixed line (`M/A` = 0.010–0.014 for every TTL at 300 FPS). **Guard sentinels** leave that line (`M/A` = 0.0009, same as per-read `VirtualQuery`). Any region in which a guard was observed is taken out of the cache and checked per read with `QueryWorkingSetEx`, never touching a guarded page. In the toggle-period sweep (P = 0.1–200 ms) they keep ≥ 95% availability and lose 20 tripwires in 151,500 cycles (about one per region lifetime); the plain TTL-100 cache loses 252 and refuses up to 90% of reads.
 
 ```powershell
 out\build\msvc-x64-release\bin\Release\safe_read_stress.exe --mode vq --csv results
 out\build\msvc-x64-release\bin\Release\safe_read_stress.exe --mode guard --csv results
+out\build\msvc-x64-release\bin\Release\safe_read_stress.exe --mode period --csv results
+python scripts\fit_guard_model.py
 ```
 
 ### Head-to-Head Baseline: Vespera vs. Frida 16.7.19
@@ -125,7 +127,7 @@ Engineering rules: `/std:c++20 /W4 /WX` with zero warnings, `Result<T>` errors (
 ```powershell
 cmake --preset msvc-x64-release
 cmake --build --preset msvc-x64-release
-ctest --preset msvc-x64-release --output-on-failure   # 91 Catch2 tests
+ctest --preset msvc-x64-release --output-on-failure   # 92 Catch2 tests
 ```
 
 Dependencies (SafetyHook, Zydis, ENet, Lua, sol2, spdlog, Catch2) are fetched by CMake. The optional Steamworks P2P backend needs `$env:STEAMWORKS_SDK_DIR` set before configuring.
