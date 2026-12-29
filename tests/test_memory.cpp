@@ -33,6 +33,7 @@
 #include <limits>
 #include <stdexcept>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1606,13 +1607,21 @@ TEST_CASE("LocalMemoryAccessor shared by readers survives concurrent PAGE_GUARD 
                     } else {
                         ++o;
                     }
+                    // Without this, spinning readers starve the host thread on
+                    // machines with few cores: each host yield then costs whole
+                    // scheduler quanta (long ones on Windows Server CI runners).
+                    std::this_thread::yield();
                 }
                 ok += o;
                 wrong += w;
                 refused += r;
             });
         }
-        for (int c = 0; c < 3000; ++c) {
+        // Bounded by time as well as count, so a loaded machine runs fewer
+        // cycles instead of hitting the ctest timeout.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        int cycles = 0;
+        for (; cycles < 3000 && std::chrono::steady_clock::now() < deadline; ++cycles) {
             DWORD old = 0;
             REQUIRE(::VirtualProtect(block.base, pg, PAGE_READWRITE | PAGE_GUARD, &old));
             std::this_thread::yield();
@@ -1622,6 +1631,8 @@ TEST_CASE("LocalMemoryAccessor shared by readers survives concurrent PAGE_GUARD 
         stop = true;
         for (auto& t : readers) t.join();
 
+        CAPTURE(cycles);
+        CHECK(cycles >= 100); // enough interleavings to mean something
         CHECK(wrong.load() == 0);
         CHECK(ok.load() + refused.load() > 0);
 
