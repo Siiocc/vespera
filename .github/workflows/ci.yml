@@ -9,6 +9,7 @@ on:
 jobs:
   build-and-test:
     runs-on: windows-2022
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -21,4 +22,5 @@ jobs:
         run: cmake --build --preset msvc-x64-release --parallel
 
       - name: Test (Catch2)
+        timeout-minutes: 10
         run: ctest --preset msvc-x64-release --output-on-failure
